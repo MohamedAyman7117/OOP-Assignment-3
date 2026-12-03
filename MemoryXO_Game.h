@@ -15,6 +15,7 @@
  * A player wins by aligning three of their hidden marks in a row, column, or diagonal.
  * If all 9 cells are filled without a winner, the game is a draw.
  */
+
 class MemoryBoard : public bgf::Board<char> {
 private:
     static constexpr char BLANK = ' ';
