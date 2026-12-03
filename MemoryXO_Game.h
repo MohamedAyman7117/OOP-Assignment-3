@@ -7,13 +7,11 @@
 #include <string>
 #include <vector>
 
-using namespace std;
-
 /**
  * @brief Memory Tic-Tac-Toe (Game #13).
  *
  * Board: 3x3 grid where marks ('X' or 'O') are stored internally on the board
- * but hidden from view on the display matrix once placed (e.g., shown as '*').
+ * but hidden from view on the display matrix once placed (shown as '*').
  * A player wins by aligning three of their hidden marks in a row, column, or diagonal.
  * If all 9 cells are filled without a winner, the game is a draw.
  */
@@ -22,7 +20,9 @@ private:
     static constexpr char BLANK = ' ';
     static constexpr char HIDDEN_MARK = '*';
 
-    vector<bgf::Move<char>> move_history;
+    std::vector<bgf::Move<char>> move_history;
+
+    bool has_three_in_line(char symbol) const;
 
 public:
     MemoryBoard();
@@ -32,15 +32,30 @@ public:
     bool is_win(const bgf::Player<char>& player) const override;
     bool is_draw(const bgf::Player<char>& player) const override;
 
-    vector<std::vector<char>> get_display_matrix() const override;
-    unique_ptr<bgf::Board<char>> clone() const override;
-    vector<bgf::Move<char>> get_valid_moves(char symbol) const override;
+    std::vector<std::vector<char>> get_display_matrix() const override;
+    std::unique_ptr<bgf::Board<char>> clone() const override;
+    std::vector<bgf::Move<char>> get_valid_moves(char symbol) const override;
+
+    bool is_board_full() const;
+    std::optional<bgf::Move<char>> get_last_move() const;
+    const std::vector<bgf::Move<char>>& get_move_history() const;
+};
+
+class MemoryMinimaxPlayer : public bgf::Player<char> {
+private:
+    char opponent_symbol() const;
+    int minimax(bgf::Board<char>& sim_board, int depth, bool is_maximizing) const;
+
+public:
+    MemoryMinimaxPlayer(std::string name, char symbol);
+
+    std::optional<bgf::Move<char>> choose_move() override;
 };
 
 class MemoryConsoleUI : public bgf::ConsoleUI<char> {
 public:
     MemoryConsoleUI();
 
-    array<shared_ptr<bgf::Player<char>>, 2> setup_players() override;
-    optional<bgf::Move<char>> get_human_move(const bgf::Player<char>& player) override;
+    std::array<std::shared_ptr<bgf::Player<char>>, 2> setup_players() override;
+    std::optional<bgf::Move<char>> get_human_move(const bgf::Player<char>& player) override;
 };
