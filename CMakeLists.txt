@@ -7,5 +7,3 @@ include_directories(.)
 
 add_executable(OOP_Assignment_3
         BoardGame_Framework.h
-        NumericalXO_Game.cpp
-        NumericalXO_Game.h)
