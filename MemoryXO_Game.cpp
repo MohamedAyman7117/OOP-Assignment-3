@@ -48,6 +48,62 @@ std::optional<bgf::Move<char>> MemoryConsoleUI::get_human_move(const bgf::Player
 
 ///////////////////////////////////////////////////////////////////////////////////
 
+////////////////////////////////////// Nour Part//////////////////////////////////
+
+MemoryBoard :: MemoryBoard() :bgf::Board<char>(3,3,' ') {}
+
+
+bool MemoryBoard::update_board(const bgf::Move<char> &move) {
+
+int x=move.get_x();
+int y=move.get_y();
+int symbol = move.get_symbol();
+
+    if (in_bounds(x,y) and (symbol=='O' or symbol=='X') and board[x][y]==BLANK ) {
+        board[x][y] = symbol;
+        n_moves++;
+        move_history.push_back(move);
+        return true;
+    }
+    return false;
+
+
+}
+
+bool MemoryBoard::undo_move(const bgf::Move<char>& move) {
+    int x = move.get_x();
+    int y = move.get_y();
+    char symbol = move.get_symbol();
+
+    if (move_history.empty() || !in_bounds(x, y)) return false;
+
+    const bgf::Move<char>& last_move = move_history.back();
+
+    if (last_move.get_x() != x || last_move.get_y() != y || last_move.get_symbol() != symbol)return false;
+    // make it undo
+    board[x][y] = BLANK;
+    --n_moves;
+    move_history.pop_back();
+
+    return true;
+}
+
+bool MemoryBoard::is_board_full() const {
+    return n_moves==9;
+}
+std::optional<bgf::Move<char>>MemoryBoard::get_last_move() const {
+    if (move_history.empty()) {
+        return std::nullopt;
+    }
+    else {
+        return   move_history.back();
+    }
+}
+const std::vector<bgf::Move<char> > &MemoryBoard::get_move_history() const {
+    return move_history;
+}
+///////////////////////////////////////////////////////////////////////////////////////
+///
 ///////////////////////////////////AHMED SAMEH PART////////////////////////////////////
 
 MemoryMinimaxPlayer::MemoryMinimaxPlayer(std::string name, char symbol)

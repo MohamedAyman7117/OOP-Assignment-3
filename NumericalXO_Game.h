@@ -41,6 +41,9 @@ public:
 
     bool update_board(const bgf::Move<int>& move) override;
     bool undo_move(const bgf::Move<int>& move) override;
+
+    bool is_number_available(int num);
+
     bool is_win(const bgf::Player<int>& player) const override;
     bool is_draw(const bgf::Player<int>& player) const override;
 

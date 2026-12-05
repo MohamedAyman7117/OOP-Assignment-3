@@ -96,6 +96,82 @@ bool NumericalBoard::undo_move(const bgf::Move<int> &move) {
 
 //////////////////////////////////////////////////////////////////////////////////////////////
 
+/////////////////////////////////////////////Nour Part////////////////////////////////////////
+bool NumericalBoard::line_sums_to_target(int a, int b, int c) const {
+    if (a+b+c==15 and a!=0 and b!=0 and c!=0) return true;
+    else return false;
+}
+bool NumericalBoard::is_win(const bgf::Player<int> &player) const {
+
+        for (int i = 0; i < 3; ++i) {
+            // row check
+            if (line_sums_to_target(board[i][0], board[i][1], board[i][2])) return true;
+            // column check
+            if (line_sums_to_target(board[0][i], board[1][i], board[2][i])) return true;
+        }
+        // diagonal check
+        if (line_sums_to_target(board[0][0], board[1][1], board[2][2])) return true;
+        if (line_sums_to_target(board[0][2], board[1][1], board[2][0])) return true;
+
+        return false;
+}
+
+bool NumericalBoard::is_draw(const bgf::Player<int> &player) const {
+
+    return is_board_full() and !is_win(player);
+}
+bool NumericalBoard::is_board_full() const {
+    return n_moves == 9;
+}
+std::vector<int> NumericalBoard::get_available_numbers(NumberParity parity) const {
+    std::vector<int>v;
+    for (int i = 1; i <= 9; ++i) {
+        if (matches_parity(i,parity) and is_number_available(i)) {
+            v.push_back(i);
+        }
+    }
+    return  v;
+}
+std::vector<bgf::Move<int>> NumericalBoard::get_valid_moves(int symbol) const {
+    NumberParity parity = (n_moves % 2 == 0)?NumberParity::ODD :NumberParity::EVEN;
+    return get_valid_moves_for_parity(parity);
+}
+
+std::vector<bgf::Move<int>>NumericalBoard:: get_valid_moves_for_parity(NumberParity parity ) const {
+std::vector<bgf::Move<int>> mv;std::vector<int> nums = get_available_numbers(parity);
+    for (int i = 0; i <= 2; ++i) {
+        for (int j = 0; j <= 2; ++j) {
+            if (board[i][j] == EMPTY) {
+                for (int n : nums) {
+                    mv.push_back(bgf::Move<int>(i, j, n));
+                }
+            }
+        }
+    }
+    return mv;
+}
+
+std::unique_ptr<bgf::Board<int>> NumericalBoard::clone()const {
+return  std::make_unique<NumericalBoard>(*this);
+}
+
+
+std::optional<bgf::Move<int>>NumericalBoard::get_last_move() const {
+
+if (move_history.empty()) {
+    return std::nullopt;
+}
+    else {
+      return   move_history.back();
+    }
+
+}
+
+const std::vector<bgf::Move<int> > &NumericalBoard::get_move_history() const {
+    return move_history;
+}
+//////////////////////////////////////////////////////////////////////////////////////////////////
+
 ////////////////////////////////////// AHMED SAMEH PART //////////////////////////////////////////
 
 NumericalConsoleUI::NumericalConsoleUI()
