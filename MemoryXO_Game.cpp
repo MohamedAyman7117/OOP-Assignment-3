@@ -1,5 +1,7 @@
 #include "MemoryXO_Game.h"
-
+#include <algorithm>
+#include <limits>
+#include <utility>
 
 ///////////////////////////////////MOHAMED PART////////////////////////////////////
 
@@ -42,6 +44,88 @@ std::optional<bgf::Move<char>> MemoryConsoleUI::get_human_move(const bgf::Player
     }
 
     return bgf::Move<char>(x, y, player.get_symbol());
+}
+
+///////////////////////////////////////////////////////////////////////////////////
+
+///////////////////////////////////AHMED SAMEH PART////////////////////////////////////
+
+MemoryMinimaxPlayer::MemoryMinimaxPlayer(std::string name, char symbol)
+    : bgf::Player<char>(std::move(name), symbol, bgf::PlayerType::AI)
+{
+}
+
+char MemoryMinimaxPlayer::opponent_symbol() const
+{
+    return (get_symbol() == 'X') ? 'O' : 'X';
+}
+
+int MemoryMinimaxPlayer::minimax(bgf::Board<char>& sim_board, int depth, bool is_maximizing) const
+{
+    bgf::Player<char> opponent("Opponent", opponent_symbol(), bgf::PlayerType::HUMAN);
+
+    if (sim_board.is_win(*this))
+        return 10 - depth;
+    if (sim_board.is_win(opponent))
+        return depth - 10;
+    if (sim_board.is_draw(*this))
+        return 0;
+
+    if (is_maximizing)
+    {
+        int best_score = std::numeric_limits<int>::min();
+        for (const auto& move : sim_board.get_valid_moves(get_symbol()))
+        {
+            sim_board.update_board(move);
+            best_score = std::max(best_score, minimax(sim_board, depth + 1, false));
+            sim_board.undo_move(move);
+        }
+        return best_score;
+    }
+    else
+    {
+        int best_score = std::numeric_limits<int>::max();
+        for (const auto& move : sim_board.get_valid_moves(opponent_symbol()))
+        {
+            sim_board.update_board(move);
+            best_score = std::min(best_score, minimax(sim_board, depth + 1, true));
+            sim_board.undo_move(move);
+        }
+        return best_score;
+    }
+}
+
+std::optional<bgf::Move<char>> MemoryMinimaxPlayer::choose_move()
+{
+    const auto* board = get_board_ptr();
+    if (!board)
+        return std::nullopt;
+
+    auto sim_board = board->clone();
+    if (!sim_board)
+        return std::nullopt;
+
+    auto valid_moves = sim_board->get_valid_moves(get_symbol());
+    if (valid_moves.empty())
+        return std::nullopt;
+
+    int best_score = std::numeric_limits<int>::min();
+    std::optional<bgf::Move<char>> best_move = std::nullopt;
+
+    for (const auto& move : valid_moves)
+    {
+        sim_board->update_board(move);
+        int score = minimax(*sim_board, 0, false);
+        sim_board->undo_move(move);
+
+        if (score > best_score)
+        {
+            best_score = score;
+            best_move = move;
+        }
+    }
+
+    return best_move;
 }
 
 ///////////////////////////////////////////////////////////////////////////////////
