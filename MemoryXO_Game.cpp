@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <limits>
 #include <utility>
+using namespace std;
 
 ///////////////////////////////////MOHAMED PART////////////////////////////////////
 
@@ -185,3 +186,88 @@ std::optional<bgf::Move<char>> MemoryMinimaxPlayer::choose_move()
 }
 
 ///////////////////////////////////////////////////////////////////////////////////
+//////////////////////////////// ADHAM FODA PART ////////////////////////////////
+
+// 1. Hide the marks
+vector<vector<char>> MemoryBoard::get_display_matrix() const
+{
+    vector<vector<char>> display = board;
+
+    for (int i = 0; i < 3; i++)
+    {
+        for (int j = 0; j < 3; j++)
+        {
+            if (display[i][j] != BLANK)
+                display[i][j] = HIDDEN_MARK;
+        }
+    }
+
+    return display;
+}
+
+// 2. Check three marks in a line
+bool MemoryBoard::has_three_in_line(char symbol) const
+{
+    // Check rows
+    for (int i = 0; i < 3; i++)
+    {
+        if (board[i][0] == symbol && board[i][1] == symbol && board[i][2] == symbol)
+            return true;
+    }
+
+    // Check columns
+    for (int j = 0; j < 3; j++)
+    {
+        if (board[0][j] == symbol && board[1][j] == symbol && board[2][j] == symbol)
+            return true;
+    }
+
+    // Check first diagonal
+    if (board[0][0] == symbol && board[1][1] == symbol && board[2][2] == symbol)
+        return true;
+
+    // Check second diagonal
+    if (board[0][2] == symbol && board[1][1] == symbol && board[2][0] == symbol)
+        return true;
+
+    return false;
+}
+
+// 3. Check winner
+bool MemoryBoard::is_win(const bgf::Player<char>& player) const
+{
+    return has_three_in_line(player.get_symbol());
+}
+
+// 4. Check draw
+bool MemoryBoard::is_draw(const bgf::Player<char>& player) const
+{
+    return is_board_full() && !has_three_in_line('X') && !has_three_in_line('O');
+}
+
+// 5. Clone the board
+unique_ptr<bgf::Board<char>> MemoryBoard::clone() const
+{
+    return make_unique<MemoryBoard>(*this);
+}
+
+// 6. Get valid moves
+vector<bgf::Move<char>> MemoryBoard::get_valid_moves(char symbol) const
+{
+    vector<bgf::Move<char>> moves;
+
+    for (int i = 0; i < 3; i++)
+    {
+        for (int j = 0; j < 3; j++)
+        {
+            if (board[i][j] == BLANK)
+            {
+                moves.emplace_back(i, j, symbol);
+            }
+        }
+    }
+
+    return moves;
+}
+
+/////////////////////////////////////////////////////////
