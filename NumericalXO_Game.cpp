@@ -2,7 +2,8 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
-
+#include <algorithm>
+using namespace std;
 ////////////////////////////////////// MOHAMED PART //////////////////////////////////////////
 
 // make default constructor with empty 3x3 board
@@ -269,3 +270,198 @@ std::optional<bgf::Move<int>> NumericalConsoleUI::get_human_move(const bgf::Play
 
 
 //////////////////////////////////////////////////////////////////////////////////////////////
+
+
+//================ ADHAM FODA PART ================
+
+// 1. Create the AI player
+NumericalMinimaxPlayer::NumericalMinimaxPlayer(
+    string name, int symbol, NumberParity parity, int depth)
+    : bgf::Player<int>(name, symbol, bgf::PlayerType::AI)
+{
+    ai_parity = parity;
+    max_depth = max(1, depth);
+}
+
+// 2. Get AI parity
+NumberParity NumericalMinimaxPlayer::get_parity() const
+{
+    return ai_parity;
+}
+
+// 3. Get opponent parity
+NumberParity NumericalMinimaxPlayer::opposite_parity(NumberParity parity)
+{
+    if (parity == NumberParity::ODD)
+        return NumberParity::EVEN;
+    else
+        return NumberParity::ODD;
+}
+
+// 4. Evaluate the board
+int NumericalMinimaxPlayer::evaluate_board(
+    const NumericalBoard& board, NumberParity current_turn_parity) const
+{
+    NumericalBoard temp = board;
+
+    vector<bgf::Move<int>> moves =
+        temp.get_valid_moves_for_parity(current_turn_parity);
+
+    int symbol = 1;
+
+    if (current_turn_parity == NumberParity::EVEN)
+        symbol = 2;
+
+    bgf::Player<int> player("Temp", symbol, bgf::PlayerType::AI);
+
+    for (bgf::Move<int> move : moves)
+    {
+        // Try a move
+        if (!temp.update_board(move))
+            continue;
+
+        bool win = temp.is_win(player);
+
+        // Undo the move
+        temp.undo_move(move);
+
+        if (win)
+        {
+            if (current_turn_parity == ai_parity)
+                return 10;
+            else
+                return -10;
+        }
+    }
+
+    return 0;
+}
+
+// 5. Minimax Algorithm
+int NumericalMinimaxPlayer::minimax(
+    NumericalBoard& sim_board, int depth, int alpha, int beta,
+    bool is_maximizing, NumberParity current_turn_parity) const
+{
+    NumberParity last_parity = opposite_parity(current_turn_parity);
+
+    int symbol = 1;
+
+    if (last_parity == NumberParity::EVEN)
+        symbol = 2;
+
+    bgf::Player<int> player("Temp", symbol, bgf::PlayerType::AI);
+
+    // Base cases
+    if (sim_board.is_win(player))
+    {
+        if (last_parity == ai_parity)
+            return 100 + depth;
+        else
+            return -100 - depth;
+    }
+
+    if (sim_board.is_board_full())
+        return 0;
+
+    if (depth <= 0)
+        return evaluate_board(sim_board, current_turn_parity);
+
+    vector<bgf::Move<int>> moves =
+        sim_board.get_valid_moves_for_parity(current_turn_parity);
+
+    if (moves.empty())
+        return 0;
+
+    int best_score;
+
+    if (is_maximizing)
+        best_score = -10000;
+    else
+        best_score = 10000;
+
+    for (bgf::Move<int> move : moves)
+    {
+        // Try the move
+        if (!sim_board.update_board(move))
+            continue;
+
+        // Recursion
+        int score = minimax(
+            sim_board, depth - 1, alpha, beta,
+            !is_maximizing,
+            opposite_parity(current_turn_parity));
+
+        // Backtracking
+        sim_board.undo_move(move);
+
+        // AI turn
+        if (is_maximizing)
+        {
+            best_score = max(best_score, score);
+            alpha = max(alpha, best_score);
+        }
+
+        // Opponent turn
+        else
+        {
+            best_score = min(best_score, score);
+            beta = min(beta, best_score);
+        }
+
+        // Alpha-Beta Pruning
+        if (beta <= alpha)
+            break;
+    }
+
+    return best_score;
+}
+
+// 6. Choose the best move
+optional<bgf::Move<int>> NumericalMinimaxPlayer::choose_move()
+{
+    const bgf::Board<int>* original_board = get_board_ptr();
+
+    if (original_board == nullptr)
+        return nullopt;
+
+    // Copy the original board
+    unique_ptr<bgf::Board<int>> copy = original_board->clone();
+
+    NumericalBoard* sim_board =
+        dynamic_cast<NumericalBoard*>(copy.get());
+
+    if (sim_board == nullptr)
+        return nullopt;
+
+    vector<bgf::Move<int>> moves =
+        sim_board->get_valid_moves_for_parity(ai_parity);
+
+    int best_score = -10000;
+    optional<bgf::Move<int>> best_move;
+
+    for (bgf::Move<int> move : moves)
+    {
+        // Try the move
+        if (!sim_board->update_board(move))
+            continue;
+
+        int score = minimax(
+            *sim_board, max_depth - 1,
+            -10000, 10000, false,
+            opposite_parity(ai_parity));
+
+        // Undo the move
+        sim_board->undo_move(move);
+
+        // Save the best move
+        if (score > best_score)
+        {
+            best_score = score;
+            best_move = move;
+        }
+    }
+
+    return best_move;
+}
+
+//=================================================
