@@ -10,6 +10,15 @@ using namespace std;
 
 NumericalBoard :: NumericalBoard() : bgf::Board<int>(3,3,EMPTY){};
 
+// checking if number is available
+
+bool NumericalBoard::is_number_available(int num) const{
+    if (num < 1 || num > 9) {
+        return false;
+    }
+    return used_numbers.find(num) == used_numbers.end();
+}
+
 // checking inputs bounds & even/odd status
 
 bool NumericalBoard::matches_parity(int num, NumberParity parity) {

@@ -7,3 +7,8 @@ include_directories(.)
 
 add_executable(OOP_Assignment_3
         BoardGame_Framework.h
+        main.cpp
+        MemoryXO_Game.cpp
+        MemoryXO_Game.h
+        NumericalXO_Game.cpp
+        NumericalXO_Game.h)
