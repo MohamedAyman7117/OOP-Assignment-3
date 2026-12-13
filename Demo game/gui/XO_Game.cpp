@@ -41,7 +41,7 @@ bool XOBoard::is_win(const bgf::Player<char>& player) const {
 
     for (int i = 0; i < 3; ++i) {
         if ((board[i][0] == s && board[i][1] == s && board[i][2] == s) ||
-            (board[0][i] == s && board[1][i] == s && board[2][i] == s)) {
+             ) {
             return true;
         }
     }

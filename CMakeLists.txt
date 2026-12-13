@@ -11,4 +11,8 @@ add_executable(OOP_Assignment_3
         MemoryXO_Game.cpp
         MemoryXO_Game.h
         NumericalXO_Game.cpp
-        NumericalXO_Game.h)
+        NumericalXO_Game.h
+        Tic_Tac_5x5.h
+        Tic_Tac_5x5.cpp
+        Word_Tic_Tac.h
+        Word_Tic_Tac.cpp)
