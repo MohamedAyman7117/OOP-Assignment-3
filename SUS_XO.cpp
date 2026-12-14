@@ -308,7 +308,9 @@ int SUSMinimaxPlayer::minimax(
 
 
 // Choose the best move
-std::optional<bgf::Move<char>>SUSMinimaxPlayer::choose_move(){const bgf::Board<char>* current_board =this->get_board_ptr();
+std::optional<bgf::Move<char>>SUSMinimaxPlayer::choose_move(){
+
+    const bgf::Board<char>* current_board = this->get_board_ptr();
 
     // check existence of board
     if (current_board == nullptr) return std::nullopt;
