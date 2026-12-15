@@ -1,4 +1,6 @@
-# include "InfinityXO_Game.h"
+#include "InfinityXO_Game.h"
+#include <iostream>
+#include <limits>
 
 //======================================== Mohamed Part ===========================================\\
 
@@ -151,6 +153,80 @@ std::optional<bgf::Move<char>> InfinityBoard::get_last_move() const
 const std::deque<bgf::Move<char>>& InfinityBoard::get_move_history() const
 {
     return active_moves;
+}
+
+//===============================================================================================//
+
+//======================================== Adham Part ===========================================//
+
+InfinityConsoleUI::InfinityConsoleUI() : bgf::ConsoleUI<char>(3) {
+}
+
+// Display the board
+void InfinityConsoleUI::display_board_matrix(const std::vector<std::vector<char>>& matrix) const {
+    bgf::ConsoleUI<char>::display_board_matrix(matrix);
+
+    int count = 0;
+
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+            if (matrix[i][j] == 'X' || matrix[i][j] == 'O') {
+                count++;
+            }
+        }
+    }
+
+    if (count == 6) {
+        std::cout << "The oldest mark will disappear on the next move.\n";
+    }
+}
+
+// Setup players
+std::array<std::shared_ptr<bgf::Player<char>>, 2> InfinityConsoleUI::setup_players() {
+    std::array<std::shared_ptr<bgf::Player<char>>, 2> players;
+
+    for (int i = 0; i < 2; i++) {
+        char symbol;
+        std::string label;
+
+        if (i == 0) {
+            symbol = 'X';
+            label = "Player X";
+        } else {
+            symbol = 'O';
+            label = "Player O";
+        }
+
+        std::string name = prompt_player_name(label);
+        bgf::PlayerType type = prompt_player_type(label);
+
+        if (type == bgf::PlayerType::RANDOM) {
+            players[i] = std::make_shared<bgf::RandomPlayer<char>>(name, symbol);
+        } else if (type == bgf::PlayerType::AI) {
+            players[i] = std::make_shared<InfinityMinimaxPlayer>(name, symbol);
+        } else {
+            players[i] = std::make_shared<bgf::Player<char>>(name, symbol, bgf::PlayerType::HUMAN);
+        }
+    }
+
+    return players;
+}
+
+// Get human move
+std::optional<bgf::Move<char>> InfinityConsoleUI::get_human_move(const bgf::Player<char>& player) {
+    int x, y;
+
+    std::cout << player.get_name() << " (" << player.get_symbol() << ")\n";
+    std::cout << "Enter row and column (0 to 2): ";
+
+    while (!(std::cin >> x >> y)) {
+        std::cin.clear();
+        std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+
+        std::cout << "Invalid input. Enter two numbers: ";
+    }
+
+    return bgf::Move<char>(x, y, player.get_symbol());
 }
 
 //===============================================================================================//
