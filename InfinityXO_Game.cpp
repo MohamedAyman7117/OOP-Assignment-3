@@ -50,4 +50,107 @@ std::unique_ptr<bgf::Board<char>> InfinityBoard::clone() const {
     return std::make_unique<InfinityBoard>(*this);
 }
 
-//==================================================================================//
+//===============================================================================================//
+
+//======================================== Ahmed Sameh Part ===========================================//
+
+InfinityBoard::InfinityBoard() : bgf::Board<char>(3, 3)
+{
+    for (int i = 0; i < rows; ++i)
+    {
+        for (int j = 0; j < columns; ++j)
+        {
+            board[i][j] = BLANK;
+        }
+    }
+    n_moves = 0;
+    active_moves.clear();
+    vanished_stack.clear();
+}
+
+bool InfinityBoard::update_board(const bgf::Move<char>& move)
+{
+    int x = move.get_x();
+    int y = move.get_y();
+    char sym = move.get_symbol();
+
+    // 1. Validate board bounds, empty cell, and valid symbol
+    if (!in_bounds(x, y))
+    {
+        return false;
+    }
+    if (board[x][y] != BLANK || (sym != 'X' && sym != 'O'))
+    {
+        return false;
+    }
+
+    // 2. Place the mark and record it in the FIFO queue
+    board[x][y] = sym;
+    ++n_moves;
+    active_moves.push_back(move);
+
+    // 3. Starting from the 7th move, remove the oldest mark
+    if (active_moves.size() > MAX_ACTIVE_MARKS)
+    {
+        bgf::Move<char> oldest = active_moves.front();
+        active_moves.pop_front();
+        board[oldest.get_x()][oldest.get_y()] = BLANK;
+
+        // Save the vanished move so undo_move() can restore it during AI search
+        vanished_stack.push_back(oldest);
+    }
+    else 
+    {
+        vanished_stack.push_back(std::nullopt);
+    }
+
+    return true;
+}
+
+bool InfinityBoard::undo_move(const bgf::Move<char>& move)
+{
+    if (active_moves.empty() || vanished_stack.empty())
+    {
+        return false;
+    }
+
+    // Ensure the move to undo matches the most recently played move
+    const bgf::Move<char>& last = active_moves.back();
+    if (move.get_x() != last.get_x() || move.get_y() != last.get_y() || move.get_symbol() != last.get_symbol())
+    {
+        return false;
+    }
+
+    // 1. Clear the last placed mark and remove it from the back of the queue
+    board[last.get_x()][last.get_y()] = BLANK;
+    active_moves.pop_back();
+
+    // 2. If a mark vanished on this turn, restore it to the board and the front of the queue
+    if (vanished_stack.back().has_value())
+    {
+        bgf::Move<char> restored = *vanished_stack.back();
+        board[restored.get_x()][restored.get_y()] = restored.get_symbol();
+        active_moves.push_front(restored);
+    }
+
+    vanished_stack.pop_back();
+    --n_moves;
+    return true;
+}
+
+std::optional<bgf::Move<char>> InfinityBoard::get_last_move() const 
+{
+    if (active_moves.empty())
+    {
+        return std::nullopt;
+    }
+
+    return active_moves.back();
+}
+
+const std::deque<bgf::Move<char>>& InfinityBoard::get_move_history() const
+{
+    return active_moves;
+}
+
+//===============================================================================================//
