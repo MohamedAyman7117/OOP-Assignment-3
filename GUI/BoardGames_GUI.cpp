@@ -12,7 +12,14 @@
 #include <string>
 #include <vector>
 
+// GDI+ gives us anti-aliased shapes, gradients and glow effects
+using std::min;
+using std::max;
+#include <objidl.h>
+#include <gdiplus.h>
+
 #pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "gdiplus.lib")
 
 // Framework core header (kept untouched per Open/Closed Principle)
 #include "BoardGame_Framework.h"
@@ -51,7 +58,9 @@ enum ControlID {
     ID_BTN_SPEED_SLOW = 20,
     ID_BTN_SPEED_NORMAL = 21,
     ID_BTN_SPEED_FAST = 22,
-    ID_GRID_BASE = 1000 // Cell (r, c) maps to ID_GRID_BASE + (r * MAX_COLS + c)
+    ID_BTN_GAMES_HUB = 23,           // Returns from an active game view to the 11-game hub
+    ID_HUB_GAME_BASE = 2000,         // Launcher card buttons map to ID_HUB_GAME_BASE + gameIndex (0..10)
+    ID_GRID_BASE = 1000              // Cell (r, c) maps to ID_GRID_BASE + (r * MAX_COLS + c)
 };
 
 // Subclass identifier for forwarding keyboard events from child controls to the main window
@@ -59,7 +68,8 @@ static constexpr UINT_PTR KEY_FORWARD_SUBCLASS_ID = 7001;
 
 // Timer ID used to step AI vs AI turns incrementally on the UI thread
 enum TimerID {
-    TIMER_AI_TURN = 1
+    TIMER_AI_TURN = 1,
+    TIMER_ANIM = 2      // Short "pop-in" animation for the newest mark
 };
 
 // Game indices matching the dropdown order
@@ -114,6 +124,7 @@ static constexpr COLORREF CLR_NEON_X_CYAN    = RGB(0, 235, 255);  // Bright cyan
 static constexpr COLORREF CLR_NEON_O_PINK    = RGB(255, 56, 168); // Bright pink for O / U / Even
 static constexpr COLORREF CLR_NEON_HIDDEN    = RGB(184, 118, 255);// Bright violet for Memory '*'
 static constexpr COLORREF CLR_WORD_LETTER    = RGB(125, 211, 252);// Distinct letter tint for Word game
+static constexpr COLORREF CLR_BOARD_PLATE    = RGB(17, 23, 38);   // Raised plate behind the board grid
 
 // ============================================================================
 // Global State
@@ -135,7 +146,12 @@ HWND g_sliderSpeed = nullptr;
 HWND g_btnSpeedSlow = nullptr;
 HWND g_btnSpeedNormal = nullptr;
 HWND g_btnSpeedFast = nullptr;
+HWND g_btnGamesHub = nullptr;
 HWND g_statusText = nullptr;
+
+// Launcher / Hub state: when true, the startup game selection cards are shown instead of the board
+bool g_inGameHub = true;
+std::vector<HWND> g_hubGameButtons;
 HWND g_extraLabel = nullptr;
 HWND g_editWordChar = nullptr;
 HWND g_comboNumChoice = nullptr;
@@ -151,6 +167,14 @@ HFONT g_uiFont = nullptr;
 HFONT g_smallUiFont = nullptr;
 HFONT g_boardFont = nullptr;
 HFONT g_smallBoardFont = nullptr;
+
+// Hover tracking (for glow effects) and the board plate rectangle drawn behind the grid
+HWND g_hoverWnd = nullptr;
+RECT g_boardPlate = {};
+bool g_hasBoardPlate = false;
+HFONT g_titleFont = nullptr;          // Title shown in the top-left of the control panel
+int g_cellsGame = -1;                 // Game the current cell controls were built for (reused between matches)
+ULONGLONG g_lastMoveTick = 0;         // When the newest mark was placed (drives the pop-in animation)
 
 // Top control card bottom coordinate (updated dynamically during LayoutControls)
 int g_panelCardBottom = 166;
@@ -193,11 +217,182 @@ void UpdateScreen(HWND hwnd);
 void StopAITimer(HWND hwnd);
 void EndCurrentMatch(HWND hwnd);
 void SetAISpeedStep(HWND hwnd, int step);
+void ShowGameHub(HWND hwnd);
+void LaunchGameFromHub(HWND hwnd, GameID gameId);
+void UpdateHubAndBoardVisibility();
+// Forward-declared because LaunchGameFromHub calls SetupMatchState before its definition
+void SetupMatchState(HWND hwnd, bool autoStart);
 bool IsCurrentTurnNonHuman();
 bool ExecuteSingleAIStep();
 bool SubmitWordMoveAt(HWND hwnd, int row, int col, char letter);
 bool SubmitNumericalMoveAt(HWND hwnd, int row, int col, int chosenNum);
 void AttachKeyForwarding(HWND hChild);
+
+// ============================================================================
+// Visual effects helpers (GDI+ anti-aliasing, gradients, neon glow, double buffering)
+// ============================================================================
+namespace fx {
+
+inline Gdiplus::Color Col(COLORREF c, int a = 255) {
+    return Gdiplus::Color(static_cast<BYTE>(a), GetRValue(c), GetGValue(c), GetBValue(c));
+}
+
+// Lightens (d > 0) or darkens (d < 0) a color
+inline COLORREF Shade(COLORREF c, int d) {
+    return RGB(std::clamp(static_cast<int>(GetRValue(c)) + d, 0, 255),
+               std::clamp(static_cast<int>(GetGValue(c)) + d, 0, 255),
+               std::clamp(static_cast<int>(GetBValue(c)) + d, 0, 255));
+}
+
+// Blends color a toward color b by pct percent (0..100)
+inline COLORREF Blend(COLORREF a, COLORREF b, int pct) {
+    return RGB((GetRValue(a) * (100 - pct) + GetRValue(b) * pct) / 100,
+               (GetGValue(a) * (100 - pct) + GetGValue(b) * pct) / 100,
+               (GetBValue(a) * (100 - pct) + GetBValue(b) * pct) / 100);
+}
+
+inline void Smooth(Gdiplus::Graphics& g) {
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+}
+
+inline void RoundPath(Gdiplus::GraphicsPath& p, float x, float y, float w, float h, float r) {
+    float d = std::min(r * 2.0f, std::min(w, h));
+    if (d < 1.0f) d = 1.0f;
+    p.AddArc(x, y, d, d, 180.0f, 90.0f);
+    p.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
+    p.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
+    p.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
+    p.CloseFigure();
+}
+
+// Vertical-gradient rounded rectangle with optional border
+inline void FillRound(Gdiplus::Graphics& g, float x, float y, float w, float h, float r,
+                      COLORREF top, COLORREF bottom, COLORREF border, float bw, int borderAlpha = 255) {
+    if (w < 2.0f || h < 2.0f) return;
+    Gdiplus::GraphicsPath path;
+    RoundPath(path, x, y, w, h, r);
+    Gdiplus::LinearGradientBrush br(Gdiplus::RectF(x, y, w, h), Col(top), Col(bottom),
+                                    Gdiplus::LinearGradientModeVertical);
+    g.FillPath(&br, &path);
+    if (bw > 0.0f) {
+        Gdiplus::Pen pen(Col(border, borderAlpha), bw);
+        pen.SetLineJoin(Gdiplus::LineJoinRound);
+        g.DrawPath(&pen, &path);
+    }
+}
+
+// Soft outer glow made of stacked translucent strokes
+inline void Glow(Gdiplus::Graphics& g, Gdiplus::GraphicsPath& path, COLORREF c, int layers = 4, int alpha = 26) {
+    for (int i = layers; i >= 1; --i) {
+        Gdiplus::Pen pen(Col(c, alpha), 1.0f + i * 2.5f);
+        pen.SetLineJoin(Gdiplus::LineJoinRound);
+        g.DrawPath(&pen, &path);
+    }
+}
+
+inline void GlowLine(Gdiplus::Graphics& g, COLORREF c, float pw, float x1, float y1, float x2, float y2) {
+    for (int i = 4; i >= 1; --i) {
+        Gdiplus::Pen p(Col(c, 26), pw + i * 3.5f);
+        p.SetStartCap(Gdiplus::LineCapRound);
+        p.SetEndCap(Gdiplus::LineCapRound);
+        g.DrawLine(&p, x1, y1, x2, y2);
+    }
+    Gdiplus::Pen core(Col(c), pw);
+    core.SetStartCap(Gdiplus::LineCapRound);
+    core.SetEndCap(Gdiplus::LineCapRound);
+    g.DrawLine(&core, x1, y1, x2, y2);
+
+    Gdiplus::Pen hi(Col(Blend(c, RGB(255, 255, 255), 60), 210), std::max(1.5f, pw * 0.35f));
+    hi.SetStartCap(Gdiplus::LineCapRound);
+    hi.SetEndCap(Gdiplus::LineCapRound);
+    g.DrawLine(&hi, x1, y1, x2, y2);
+}
+
+inline void GlowEllipse(Gdiplus::Graphics& g, COLORREF c, float pw, float x, float y, float w, float h) {
+    for (int i = 4; i >= 1; --i) {
+        Gdiplus::Pen p(Col(c, 26), pw + i * 3.5f);
+        g.DrawEllipse(&p, x, y, w, h);
+    }
+    Gdiplus::Pen core(Col(c), pw);
+    g.DrawEllipse(&core, x, y, w, h);
+    Gdiplus::Pen hi(Col(Blend(c, RGB(255, 255, 255), 60), 210), std::max(1.5f, pw * 0.35f));
+    g.DrawEllipse(&hi, x, y, w, h);
+}
+
+// Plain GDI text (ClearType) drawn onto a double-buffered DC
+inline void Text(HDC dc, const char* s, RECT r, HFONT font, COLORREF col, UINT fmt) {
+    HGDIOBJ old = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, col);
+    DrawTextA(dc, s, -1, &r, fmt | DT_NOPREFIX);
+    SelectObject(dc, old);
+}
+
+// Off-screen buffer: everything is drawn to memory, then blitted once (no flicker)
+struct Canvas {
+    HDC dst;
+    RECT rc;
+    int w, h;
+    HDC mem;
+    HBITMAP bmp;
+    HGDIOBJ oldBmp;
+
+    Canvas(HDC hdc, const RECT& r, COLORREF backdrop) : dst(hdc), rc(r) {
+        w = r.right - r.left;
+        h = r.bottom - r.top;
+        mem = CreateCompatibleDC(hdc);
+        bmp = CreateCompatibleBitmap(hdc, w, h);
+        oldBmp = SelectObject(mem, bmp);
+        HBRUSH b = CreateSolidBrush(backdrop);
+        RECT lr = { 0, 0, w, h };
+        FillRect(mem, &lr, b);
+        DeleteObject(b);
+    }
+    ~Canvas() {
+        BitBlt(dst, rc.left, rc.top, w, h, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, oldBmp);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+    }
+    Canvas(const Canvas&) = delete;
+    Canvas& operator=(const Canvas&) = delete;
+};
+
+} // namespace fx
+
+// Updates a control's text only when it really changed (avoids needless repaints = flicker)
+static void SetTextIfChanged(HWND h, const char* s) {
+    if (!h) return;
+    char cur[256] = {};
+    GetWindowTextA(h, cur, sizeof(cur));
+    if (std::strcmp(cur, s) != 0) SetWindowTextA(h, s);
+}
+
+// Freezes painting of the main window while many controls are shown/hidden/moved,
+// then repaints everything once at the end (removes the stutter when switching screens)
+struct RedrawBatch {
+    HWND h;
+    bool active;
+    explicit RedrawBatch(HWND hw) : h(hw), active(hw && IsWindowVisible(hw) != 0) {
+        if (active) SendMessageA(h, WM_SETREDRAW, FALSE, 0);
+    }
+    ~RedrawBatch() {
+        if (active) {
+            SendMessageA(h, WM_SETREDRAW, TRUE, 0);
+            RedrawWindow(h, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        }
+    }
+    RedrawBatch(const RedrawBatch&) = delete;
+    RedrawBatch& operator=(const RedrawBatch&) = delete;
+};
+
+// Starts the short animation that makes the newest mark "pop" into its cell
+static void StartMoveAnimation() {
+    g_lastMoveTick = GetTickCount64();
+    if (g_hWnd) SetTimer(g_hWnd, TIMER_ANIM, 16, nullptr);
+}
+
 
 // ============================================================================
 // Child Control Keyboard Forwarding (Fixes Focus Capture on Buttons/Sliders)
@@ -208,6 +403,33 @@ void AttachKeyForwarding(HWND hChild);
 LRESULT CALLBACK KeyForwardSubclassProc(
     HWND hChild, UINT msg, WPARAM wParam, LPARAM lParam,
     UINT_PTR uIdSubclass, DWORD_PTR /*dwRefData*/) {
+
+    // Owner-drawn buttons paint every pixel themselves: skipping the default erase removes the flashing
+    if (msg == WM_ERASEBKGND) {
+        char cls[16] = {};
+        GetClassNameA(hChild, cls, sizeof(cls));
+        if (lstrcmpiA(cls, "Button") == 0 &&
+            (GetWindowLongA(hChild, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW) {
+            return 1;
+        }
+    }
+
+    // Hover tracking so buttons/cards/cells can light up under the mouse
+    if (msg == WM_MOUSEMOVE) {
+        if (g_hoverWnd != hChild) {
+            HWND prev = g_hoverWnd;
+            g_hoverWnd = hChild;
+            if (prev) InvalidateRect(prev, nullptr, FALSE);
+            InvalidateRect(hChild, nullptr, FALSE);
+            TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hChild, 0 };
+            TrackMouseEvent(&tme);
+        }
+    } else if (msg == WM_MOUSELEAVE) {
+        if (g_hoverWnd == hChild) {
+            g_hoverWnd = nullptr;
+            InvalidateRect(hChild, nullptr, FALSE);
+        }
+    }
 
     if (uIdSubclass == KEY_FORWARD_SUBCLASS_ID && g_hWnd &&
         (g_currentGame == GAME_WORD || g_currentGame == GAME_NUMERICAL) &&
@@ -518,6 +740,7 @@ bool SelectNumericalDigitFromKeyboard(int digit) {
 
 // Destroys existing grid cell buttons before recreating a board
 void DestroyBoardButtons() {
+    g_hoverWnd = nullptr;
     for (auto& row : g_cells) {
         for (HWND btn : row) {
             if (btn) DestroyWindow(btn);
@@ -556,6 +779,211 @@ void CreateBoardButtons(HWND hwnd) {
     LayoutControls(hwnd);
 }
 
+
+// ============================================================================
+// Game Selection Hub (Startup Launcher Screen for All 11 Games)
+// ============================================================================
+
+// Returns a concise subtitle (board shape and special mechanic) for each hub card
+const char* GetGameHubSubtitle(int gameId) {
+    switch (gameId) {
+        case GAME_SUS:           return "3x3  |  Score S-U-S lines";
+        case GAME_FOUR_IN_A_ROW: return "6x7  |  Drop & connect 4";
+        case GAME_5X5:           return "5x5  |  Most 3-in-a-row (24 moves)";
+        case GAME_WORD:          return "3x3  |  Form 3-letter words";
+        case GAME_MISERE:        return "3x3  |  Avoid 3-in-a-row";
+        case GAME_DIAMOND:       return "5x5  |  Line of 3 + line of 4";
+        case GAME_4X4:           return "4x4  |  Slide piece to neighbor";
+        case GAME_PYRAMID:       return "3x5  |  Pyramid 3-in-a-row";
+        case GAME_NUMERICAL:     return "3x3  |  Odd/Even sum to 15";
+        case GAME_INFINITY:      return "3x3  |  Oldest mark fades after 6";
+        case GAME_MEMORY:        return "3x3  |  Hidden '*' memory grid";
+        default:                 return "Board Game";
+    }
+}
+
+// Creates the 11 launcher card buttons once during window creation
+void CreateHubGameButtons(HWND hwnd) {
+    g_hubGameButtons.clear();
+    g_hubGameButtons.reserve(11);
+
+    for (int i = 0; i <= 10; ++i) {
+        HWND hCard = CreateWindowA(
+            "BUTTON",
+            GetGameName(i),
+            WS_CHILD | BS_OWNERDRAW,
+            0, 0, 220, 74,
+            hwnd,
+            (HMENU)(INT_PTR)(ID_HUB_GAME_BASE + i),
+            nullptr,
+            nullptr
+        );
+        AttachKeyForwarding(hCard);
+        g_hubGameButtons.push_back(hCard);
+    }
+}
+
+// Toggles visibility between the 11-game startup hub and the active game board/controls
+void UpdateHubAndBoardVisibility() {
+    int showHubCmd = g_inGameHub ? SW_SHOW : SW_HIDE;
+    int showGameCmd = g_inGameHub ? SW_HIDE : SW_SHOW;
+
+    // Start / Restart / End / Help only make sense while a game board is open
+    if (g_btnStart) ShowWindow(g_btnStart, showGameCmd);
+    if (g_btnRestart) ShowWindow(g_btnRestart, showGameCmd);
+    if (g_btnEnd) ShowWindow(g_btnEnd, showGameCmd);
+    if (g_btnHelp) ShowWindow(g_btnHelp, showGameCmd);
+    if (g_lblGame) {
+        LONG_PTR st = GetWindowLongPtrA(g_lblGame, GWL_STYLE);
+        st = (st & ~static_cast<LONG_PTR>(SS_TYPEMASK)) | (g_inGameHub ? SS_CENTER : SS_LEFT);
+        SetWindowLongPtrA(g_lblGame, GWL_STYLE, st);
+        InvalidateRect(g_lblGame, nullptr, TRUE);
+    }
+    SetTextIfChanged(g_lblGame, g_inGameHub ? "Board Games Arena"
+                                            : GetGameName(static_cast<int>(g_currentGame)));
+
+    for (HWND hCard : g_hubGameButtons) {
+        if (hCard) ShowWindow(hCard, showHubCmd);
+    }
+
+    // Keep top row (Game combo, Start, Restart, End, Help, Games Hub) visible in both views
+    if (g_btnGamesHub) {
+        ShowWindow(g_btnGamesHub, g_inGameHub ? SW_HIDE : SW_SHOW);
+    }
+
+    // Hide match-specific controls and board cells while browsing the startup game hub
+    if (g_lblP1) ShowWindow(g_lblP1, showGameCmd);
+    if (g_comboP1Type) ShowWindow(g_comboP1Type, showGameCmd);
+    if (g_lblP2) ShowWindow(g_lblP2, showGameCmd);
+    if (g_comboP2Type) ShowWindow(g_comboP2Type, showGameCmd);
+    if (g_lblSpeed) ShowWindow(g_lblSpeed, showGameCmd);
+    if (g_sliderSpeed) ShowWindow(g_sliderSpeed, showGameCmd);
+    if (g_btnSpeedSlow) ShowWindow(g_btnSpeedSlow, showGameCmd);
+    if (g_btnSpeedNormal) ShowWindow(g_btnSpeedNormal, showGameCmd);
+    if (g_btnSpeedFast) ShowWindow(g_btnSpeedFast, showGameCmd);
+
+    if (g_inGameHub) {
+        if (g_extraLabel) ShowWindow(g_extraLabel, SW_HIDE);
+        if (g_editWordChar) ShowWindow(g_editWordChar, SW_HIDE);
+        if (g_comboNumChoice) ShowWindow(g_comboNumChoice, SW_HIDE);
+    } else {
+        UpdateExtraControls();
+    }
+
+    for (int r = 0; r < g_rows; ++r) {
+        for (int c = 0; c < g_cols; ++c) {
+            if (!g_cells.empty() && r < (int)g_cells.size() && c < (int)g_cells[r].size() && g_cells[r][c]) {
+                bool playable = IsPlayableShapeCell(g_currentGame, r, c);
+                ShowWindow(g_cells[r][c], (!g_inGameHub && playable) ? SW_SHOW : SW_HIDE);
+            }
+        }
+    }
+}
+
+// Opens the 11-game selection hub and halts any running AI timer
+void ShowGameHub(HWND hwnd) {
+    RedrawBatch batch(hwnd);
+    StopAITimer(hwnd);
+    g_matchStarted = false;
+    g_matchEndedManually = false;
+    g_hasSelectedOrigin = false;
+    g_originRow = -1;
+    g_originCol = -1;
+    g_inGameHub = true;
+
+    UpdateHubAndBoardVisibility();
+    LayoutControls(hwnd);
+    SetTextIfChanged(g_statusText, "Pick a game below to open its board");
+}
+
+// Selects a game from the hub cards and opens its board; the match begins only when Start is pressed
+void LaunchGameFromHub(HWND hwnd, GameID gameId) {
+    RedrawBatch batch(hwnd);
+    int clampedIdx = std::clamp(static_cast<int>(gameId), 0, 10);
+    g_currentGame = static_cast<GameID>(clampedIdx);
+    g_inGameHub = false;
+
+    SendMessageA(g_comboGame, CB_SETCURSEL, clampedIdx, 0);
+    SyncPlayerTypeDropdownsForGame(g_currentGame);
+    UpdateHubAndBoardVisibility();
+    SetupMatchState(hwnd, false);
+    LayoutControls(hwnd);
+}
+
+// Draws each game selection card on the startup hub with title, subtitle, and hover/press feedback
+void DrawHubGameCard(const DRAWITEMSTRUCT* dis) {
+    RECT rc = dis->rcItem;
+    if (rc.right <= rc.left || rc.bottom <= rc.top) return;
+
+    int gameIdx = static_cast<int>(dis->CtlID) - ID_HUB_GAME_BASE;
+    bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+    bool focused = (dis->itemState & ODS_FOCUS) != 0;
+    bool isCurrent = (gameIdx == static_cast<int>(g_currentGame));
+    bool hot = (dis->hwndItem == g_hoverWnd);
+
+    static const COLORREF kAccents[5] = {
+        CLR_NEON_X_CYAN, CLR_NEON_O_PINK, CLR_NEON_HIDDEN, CLR_BORDER_VALID, CLR_BORDER_LAST
+    };
+    COLORREF accent = kAccents[((gameIdx % 5) + 5) % 5];
+
+    fx::Canvas cv(dis->hDC, rc, CLR_BG_DARK);
+    const float w = static_cast<float>(cv.w);
+    const float h = static_cast<float>(cv.h);
+    const float inset = pressed ? 4.0f : 3.0f;
+    float badgeD = std::clamp(h - 2.0f * inset - 24.0f, 26.0f, 46.0f);
+    float badgeX = inset + 16.0f;
+    float badgeY = (h - badgeD) / 2.0f;
+
+    {
+        Gdiplus::Graphics g(cv.mem);
+        fx::Smooth(g);
+
+        COLORREF top = pressed ? RGB(34, 48, 82) : (hot ? RGB(38, 52, 88) : RGB(30, 38, 62));
+        COLORREF bot = pressed ? RGB(24, 34, 62) : (hot ? RGB(26, 36, 64) : RGB(20, 26, 44));
+        COLORREF border = focused ? CLR_NEON_X_CYAN
+                        : (hot ? accent
+                        : (isCurrent ? CLR_ACCENT_START : fx::Shade(CLR_CELL_BORDER, -26)));
+
+        if (hot || focused) {
+            Gdiplus::GraphicsPath gp;
+            fx::RoundPath(gp, inset + 0.5f, inset + 0.5f, w - 2 * inset - 1.0f, h - 2 * inset - 1.0f, 14.0f);
+            fx::Glow(g, gp, focused ? CLR_NEON_X_CYAN : accent, 3, 22);
+        }
+        fx::FillRound(g, inset, inset, w - 2 * inset, h - 2 * inset, 14.0f, top, bot, border,
+                      (hot || focused || isCurrent) ? 2.0f : 1.2f);
+
+        // Accent strip along the left edge
+        {
+            Gdiplus::GraphicsPath strip;
+            fx::RoundPath(strip, inset + 6.0f, inset + 14.0f, 4.0f, h - 2 * inset - 28.0f, 2.0f);
+            Gdiplus::SolidBrush sb(fx::Col(accent, 230));
+            g.FillPath(&sb, &strip);
+        }
+
+        // Number badge
+        Gdiplus::SolidBrush badgeFill(fx::Col(accent, 38));
+        g.FillEllipse(&badgeFill, badgeX, badgeY, badgeD, badgeD);
+        Gdiplus::Pen ring(fx::Col(accent, 235), 2.0f);
+        g.DrawEllipse(&ring, badgeX, badgeY, badgeD, badgeD);
+    }
+
+    // Texts (GDI / ClearType)
+    char num[8] = {};
+    wsprintfA(num, "%d", gameIdx + 1);
+    RECT badgeRc = { static_cast<int>(badgeX), static_cast<int>(badgeY),
+                     static_cast<int>(badgeX + badgeD), static_cast<int>(badgeY + badgeD) };
+    fx::Text(cv.mem, num, badgeRc, g_uiFont, accent, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    int textLeft = static_cast<int>(badgeX + badgeD + 14.0f);
+    int ty = std::max(4, (cv.h - 40) / 2);
+    RECT titleRc = { textLeft, ty, cv.w - 14, ty + 22 };
+    RECT subRc = { textLeft, ty + 22, cv.w - 14, ty + 42 };
+    fx::Text(cv.mem, GetGameName(gameIdx), titleRc, g_uiFont, CLR_TEXT_LIGHT,
+             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    fx::Text(cv.mem, GetGameHubSubtitle(gameIdx), subRc, g_smallUiFont, CLR_TEXT_MUTED,
+             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+
 // Recomputes positions and wraps controls cleanly on narrow windows or fullscreen/maximize
 void LayoutControls(HWND hwnd) {
     RECT rc = {};
@@ -569,153 +997,195 @@ void LayoutControls(HWND hwnd) {
     const int usableWidth = std::max(280, width - 2 * margin);
     const int rightEdge = margin + usableWidth;
 
-    // Row 1: Game selector + Start + Restart + End + Help
-    int startBtnW = 70;
-    int restartBtnW = 78;
-    int endBtnW = 60;
-    int helpBtnW = 64;
+    // Row 1: Game selector + Start + Restart + End + Help (+ Games Hub button in board view)
+    int startBtnW = 68;
+    int restartBtnW = 76;
+    int endBtnW = 56;
+    int helpBtnW = 60;
+    int hubBtnW = g_inGameHub ? 0 : 72;
     int lblGameW = 48;
     int gap = 6;
-    int minRow1Combo = 150;
-    int row1FixedW = lblGameW + startBtnW + restartBtnW + endBtnW + helpBtnW + 5 * gap;
+    int extraBtnCount = g_inGameHub ? 4 : 5;
+    int minRow1Combo = 140;
+    int row1FixedW = lblGameW + startBtnW + restartBtnW + endBtnW + helpBtnW + hubBtnW + extraBtnCount * gap;
 
     int row2Y = 53;
     int x = margin;
 
-    if (row1FixedW + minRow1Combo <= usableWidth) {
+    if (g_inGameHub) {
+        // Hub: just the title across the panel
+        MoveWindow(g_lblGame, margin, 15, usableWidth, 28, FALSE);
+        row2Y = 54;
+    } else if (row1FixedW + minRow1Combo <= usableWidth) {
         int comboGameW = usableWidth - row1FixedW;
-        MoveWindow(g_lblGame, x, 17, lblGameW, 24, TRUE);
-        x += lblGameW + gap;
-        MoveWindow(g_comboGame, x, 13, comboGameW, 260, TRUE);
-        x += comboGameW + gap;
-        MoveWindow(g_btnStart, x, 13, startBtnW, 31, TRUE);
+        // The title takes the space the old game drop-down used (selection now happens in the hub)
+        MoveWindow(g_lblGame, x, 15, lblGameW + gap + comboGameW, 28, FALSE);
+        x += lblGameW + gap + comboGameW + gap;
+        MoveWindow(g_btnStart, x, 13, startBtnW, 31, FALSE);
         x += startBtnW + gap;
-        MoveWindow(g_btnRestart, x, 13, restartBtnW, 31, TRUE);
+        MoveWindow(g_btnRestart, x, 13, restartBtnW, 31, FALSE);
         x += restartBtnW + gap;
-        MoveWindow(g_btnEnd, x, 13, endBtnW, 31, TRUE);
+        MoveWindow(g_btnEnd, x, 13, endBtnW, 31, FALSE);
         x += endBtnW + gap;
-        MoveWindow(g_btnHelp, x, 13, helpBtnW, 31, TRUE);
+        MoveWindow(g_btnHelp, x, 13, helpBtnW, 31, FALSE);
+        x += helpBtnW + gap;
+        if (!g_inGameHub && g_btnGamesHub) {
+            MoveWindow(g_btnGamesHub, x, 13, hubBtnW, 31, FALSE);
+        }
         row2Y = 54;
     } else {
         // Narrow window fallback: put Game combo on top line and action buttons right below it
-        MoveWindow(g_lblGame, margin, 15, lblGameW, 24, TRUE);
-        MoveWindow(g_comboGame, margin + lblGameW + gap, 11,
-                   std::max(120, usableWidth - lblGameW - gap), 260, TRUE);
+        MoveWindow(g_lblGame, margin, 11, usableWidth, 28, FALSE);
 
         int bx = margin;
-        MoveWindow(g_btnStart, bx, 47, startBtnW, 29, TRUE);
+        MoveWindow(g_btnStart, bx, 47, startBtnW, 29, FALSE);
         bx += startBtnW + gap;
-        MoveWindow(g_btnRestart, bx, 47, restartBtnW, 29, TRUE);
+        MoveWindow(g_btnRestart, bx, 47, restartBtnW, 29, FALSE);
         bx += restartBtnW + gap;
-        MoveWindow(g_btnEnd, bx, 47, endBtnW, 29, TRUE);
+        MoveWindow(g_btnEnd, bx, 47, endBtnW, 29, FALSE);
         bx += endBtnW + gap;
-        MoveWindow(g_btnHelp, bx, 47, helpBtnW, 29, TRUE);
+        MoveWindow(g_btnHelp, bx, 47, helpBtnW, 29, FALSE);
+        bx += helpBtnW + gap;
+        if (!g_inGameHub && g_btnGamesHub) {
+            MoveWindow(g_btnGamesHub, bx, 47, hubBtnW, 29, FALSE);
+        }
         row2Y = 86;
     }
 
-    // Row 2: P1 & P2 selectors + AI Speed slider + Slow/Normal/Fast presets + optional game input
-    int pLblW = 26;
-    int pComboW = 104;
-    int speedLblW = 112;
-    int speedSliderW = 102;
-    int presetW = 46;
-    int presetsTotalW = 3 * presetW + 2 * 4;
-
-    int row2NeededW = (pLblW + 4 + pComboW + 8) * 2 + speedLblW + 4 + speedSliderW + 8 + presetsTotalW;
-    int row3Y = row2Y + 38;
+    int row3Y = row2Y;
     x = margin;
 
-    if (row2NeededW <= usableWidth) {
-        MoveWindow(g_lblP1, x, row2Y + 4, pLblW, 24, TRUE);
-        x += pLblW + 4;
-        MoveWindow(g_comboP1Type, x, row2Y, pComboW, 140, TRUE);
-        x += pComboW + 8;
+    if (!g_inGameHub) {
+        // Row 2: P1 & P2 selectors + AI Speed slider + Slow/Normal/Fast presets + optional game input
+        int pLblW = 26;
+        int pComboW = 104;
+        int speedLblW = 112;
+        int speedSliderW = 102;
+        int presetW = 46;
+        int presetsTotalW = 3 * presetW + 2 * 4;
 
-        MoveWindow(g_lblP2, x, row2Y + 4, pLblW, 24, TRUE);
-        x += pLblW + 4;
-        MoveWindow(g_comboP2Type, x, row2Y, pComboW, 140, TRUE);
-        x += pComboW + 10;
+        int row2NeededW = (pLblW + 4 + pComboW + 8) * 2 + speedLblW + 4 + speedSliderW + 8 + presetsTotalW;
+        row3Y = row2Y + 38;
 
-        MoveWindow(g_lblSpeed, x, row2Y + 4, speedLblW, 24, TRUE);
-        x += speedLblW + 4;
-        MoveWindow(g_sliderSpeed, x, row2Y, speedSliderW, 28, TRUE);
-        x += speedSliderW + 6;
+        if (row2NeededW <= usableWidth) {
+            MoveWindow(g_lblP1, x, row2Y + 4, pLblW, 24, FALSE);
+            x += pLblW + 4;
+            MoveWindow(g_comboP1Type, x, row2Y, pComboW, 140, FALSE);
+            x += pComboW + 8;
 
-        MoveWindow(g_btnSpeedSlow, x, row2Y + 1, presetW, 26, TRUE);
-        x += presetW + 4;
-        MoveWindow(g_btnSpeedNormal, x, row2Y + 1, presetW, 26, TRUE);
-        x += presetW + 4;
-        MoveWindow(g_btnSpeedFast, x, row2Y + 1, presetW, 26, TRUE);
-        x += presetW + 10;
+            MoveWindow(g_lblP2, x, row2Y + 4, pLblW, 24, FALSE);
+            x += pLblW + 4;
+            MoveWindow(g_comboP2Type, x, row2Y, pComboW, 140, FALSE);
+            x += pComboW + 10;
 
-        int extraAreaWidth = rightEdge - x;
-        if (extraAreaWidth >= 90) {
-            if (g_currentGame == GAME_WORD) {
-                int inputW = 44;
-                int lblW = std::max(44, extraAreaWidth - inputW - 6);
-                MoveWindow(g_extraLabel, x, row2Y + 4, lblW, 24, TRUE);
-                MoveWindow(g_editWordChar, x + lblW + 6, row2Y, inputW, 28, TRUE);
-            } else if (g_currentGame == GAME_NUMERICAL) {
-                int inputW = 54;
-                int lblW = std::max(36, extraAreaWidth - inputW - 6);
-                MoveWindow(g_extraLabel, x, row2Y + 4, lblW, 24, TRUE);
-                MoveWindow(g_comboNumChoice, x + lblW + 6, row2Y, inputW, 160, TRUE);
-            } else if (g_currentGame == GAME_4X4) {
-                MoveWindow(g_extraLabel, x, row2Y + 4, extraAreaWidth, 24, TRUE);
+            MoveWindow(g_lblSpeed, x, row2Y + 4, speedLblW, 24, FALSE);
+            x += speedLblW + 4;
+            MoveWindow(g_sliderSpeed, x, row2Y, speedSliderW, 28, FALSE);
+            x += speedSliderW + 6;
+
+            MoveWindow(g_btnSpeedSlow, x, row2Y + 1, presetW, 26, FALSE);
+            x += presetW + 4;
+            MoveWindow(g_btnSpeedNormal, x, row2Y + 1, presetW, 26, FALSE);
+            x += presetW + 4;
+            MoveWindow(g_btnSpeedFast, x, row2Y + 1, presetW, 26, FALSE);
+            x += presetW + 10;
+
+            int extraAreaWidth = rightEdge - x;
+            if (extraAreaWidth >= 90) {
+                if (g_currentGame == GAME_WORD) {
+                    int inputW = 44;
+                    int lblW = std::max(44, extraAreaWidth - inputW - 6);
+                    MoveWindow(g_extraLabel, x, row2Y + 4, lblW, 24, FALSE);
+                    MoveWindow(g_editWordChar, x + lblW + 6, row2Y, inputW, 28, FALSE);
+                } else if (g_currentGame == GAME_NUMERICAL) {
+                    int inputW = 54;
+                    int lblW = std::max(36, extraAreaWidth - inputW - 6);
+                    MoveWindow(g_extraLabel, x, row2Y + 4, lblW, 24, FALSE);
+                    MoveWindow(g_comboNumChoice, x + lblW + 6, row2Y, inputW, 160, FALSE);
+                } else if (g_currentGame == GAME_4X4) {
+                    MoveWindow(g_extraLabel, x, row2Y + 4, extraAreaWidth, 24, FALSE);
+                }
+            } else {
+                // Place extra game input on its own sub-row if horizontal space is tight
+                int ex = margin;
+                if (g_currentGame == GAME_WORD) {
+                    MoveWindow(g_extraLabel, ex, row3Y + 4, 155, 24, FALSE);
+                    MoveWindow(g_editWordChar, ex + 161, row3Y, 44, 28, FALSE);
+                    row3Y += 36;
+                } else if (g_currentGame == GAME_NUMERICAL) {
+                    MoveWindow(g_extraLabel, ex, row3Y + 4, 155, 24, FALSE);
+                    MoveWindow(g_comboNumChoice, ex + 161, row3Y, 56, 160, FALSE);
+                    row3Y += 36;
+                } else if (g_currentGame == GAME_4X4) {
+                    MoveWindow(g_extraLabel, ex, row3Y + 4, usableWidth, 24, FALSE);
+                    row3Y += 34;
+                }
             }
         } else {
-            // Place extra game input on its own sub-row if horizontal space is tight
-            int ex = margin;
-            if (g_currentGame == GAME_WORD) {
-                MoveWindow(g_extraLabel, ex, row3Y + 4, 155, 24, TRUE);
-                MoveWindow(g_editWordChar, ex + 161, row3Y, 44, 28, TRUE);
-                row3Y += 36;
-            } else if (g_currentGame == GAME_NUMERICAL) {
-                MoveWindow(g_extraLabel, ex, row3Y + 4, 155, 24, TRUE);
-                MoveWindow(g_comboNumChoice, ex + 161, row3Y, 56, 160, TRUE);
-                row3Y += 36;
-            } else if (g_currentGame == GAME_4X4) {
-                MoveWindow(g_extraLabel, ex, row3Y + 4, usableWidth, 24, TRUE);
-                row3Y += 34;
-            }
+            // Wrap P1/P2 onto row2Y and AI speed + presets onto a dedicated row below
+            MoveWindow(g_lblP1, x, row2Y + 4, pLblW, 24, FALSE);
+            x += pLblW + 4;
+            MoveWindow(g_comboP1Type, x, row2Y, pComboW, 140, FALSE);
+            x += pComboW + 10;
+
+            MoveWindow(g_lblP2, x, row2Y + 4, pLblW, 24, FALSE);
+            x += pLblW + 4;
+            MoveWindow(g_comboP2Type, x, row2Y, pComboW, 140, FALSE);
+
+            int speedRowY = row2Y + 36;
+            int sx = margin;
+            int localSliderW = std::clamp(usableWidth - speedLblW - presetsTotalW - 20, 72, 130);
+            MoveWindow(g_lblSpeed, sx, speedRowY + 4, speedLblW, 24, FALSE);
+            sx += speedLblW + 4;
+            MoveWindow(g_sliderSpeed, sx, speedRowY, localSliderW, 28, FALSE);
+            sx += localSliderW + 6;
+            MoveWindow(g_btnSpeedSlow, sx, speedRowY + 1, presetW, 26, FALSE);
+            sx += presetW + 4;
+            MoveWindow(g_btnSpeedNormal, sx, speedRowY + 1, presetW, 26, FALSE);
+            sx += presetW + 4;
+            MoveWindow(g_btnSpeedFast, sx, speedRowY + 1, presetW, 26, FALSE);
+
+            row3Y = speedRowY + 36;
         }
-    } else {
-        // Wrap P1/P2 onto row2Y and AI speed + presets onto a dedicated row below
-        MoveWindow(g_lblP1, x, row2Y + 4, pLblW, 24, TRUE);
-        x += pLblW + 4;
-        MoveWindow(g_comboP1Type, x, row2Y, pComboW, 140, TRUE);
-        x += pComboW + 10;
-
-        MoveWindow(g_lblP2, x, row2Y + 4, pLblW, 24, TRUE);
-        x += pLblW + 4;
-        MoveWindow(g_comboP2Type, x, row2Y, pComboW, 140, TRUE);
-
-        int speedRowY = row2Y + 36;
-        int sx = margin;
-        int localSliderW = std::clamp(usableWidth - speedLblW - presetsTotalW - 20, 72, 130);
-        MoveWindow(g_lblSpeed, sx, speedRowY + 4, speedLblW, 24, TRUE);
-        sx += speedLblW + 4;
-        MoveWindow(g_sliderSpeed, sx, speedRowY, localSliderW, 28, TRUE);
-        sx += localSliderW + 6;
-        MoveWindow(g_btnSpeedSlow, sx, speedRowY + 1, presetW, 26, TRUE);
-        sx += presetW + 4;
-        MoveWindow(g_btnSpeedNormal, sx, speedRowY + 1, presetW, 26, TRUE);
-        sx += presetW + 4;
-        MoveWindow(g_btnSpeedFast, sx, speedRowY + 1, presetW, 26, TRUE);
-
-        row3Y = speedRowY + 36;
     }
 
     // Status row + panel bottom boundary
     const int statusH = 28;
-    MoveWindow(g_statusText, margin, row3Y, usableWidth, statusH, TRUE);
+    MoveWindow(g_statusText, margin, row3Y, usableWidth, statusH, FALSE);
     g_panelCardBottom = row3Y + statusH + 10;
 
-    // Remaining space below panel for centered board grid (scales up in fullscreen/maximize)
+    // Remaining space below panel for either the 11-game hub grid or the active game board
     const int boardTop = g_panelCardBottom + 16;
     const int boardBottom = height - margin;
     const int availW = usableWidth;
     const int availH = std::max(120, boardBottom - boardTop);
+
+    g_hasBoardPlate = false;
+
+    if (g_inGameHub) {
+        int totalCards = static_cast<int>(g_hubGameButtons.size());
+        if (totalCards > 0) {
+            const int cardGap = 12;
+            int cols = (availW >= 780) ? 3 : ((availW >= 500) ? 2 : 1);
+            int rows = (totalCards + cols - 1) / cols;
+            int cardW = std::max(180, (availW - (cols - 1) * cardGap) / cols);
+            int cardH = std::clamp((availH - (rows - 1) * cardGap) / rows, 56, 110);
+
+            int gridW = cols * cardW + (cols - 1) * cardGap;
+            int startX = margin + (availW - gridW) / 2;
+            int startY = boardTop;
+
+            for (int i = 0; i < totalCards; ++i) {
+                int r = i / cols;
+                int c = i % cols;
+                int cx = startX + c * (cardW + cardGap);
+                int cy = startY + r * (cardH + cardGap);
+                MoveWindow(g_hubGameButtons[i], cx, cy, cardW, cardH, FALSE);
+            }
+        }
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        return;
+    }
 
     if (g_cells.empty() || g_rows <= 0 || g_cols <= 0) return;
 
@@ -729,6 +1199,14 @@ void LayoutControls(HWND hwnd) {
     int gridStartX = margin + (availW - gridW) / 2;
     int gridStartY = boardTop + (availH - gridH) / 2;
 
+    // Plate rectangle drawn behind the grid (see WM_ERASEBKGND)
+    {
+        const int platePad = 14;
+        g_boardPlate = { gridStartX - platePad, gridStartY - platePad,
+                         gridStartX + gridW + platePad, gridStartY + gridH + platePad };
+        g_hasBoardPlate = true;
+    }
+
     HFONT cellFont = (btnSize >= 74) ? g_boardFont : g_smallBoardFont;
 
     for (int r = 0; r < g_rows; ++r) {
@@ -737,12 +1215,12 @@ void LayoutControls(HWND hwnd) {
             if (!hBtn) continue;
             int bx = gridStartX + c * (btnSize + cellGap);
             int by = gridStartY + r * (btnSize + cellGap);
-            MoveWindow(hBtn, bx, by, btnSize, btnSize, TRUE);
-            SendMessageA(hBtn, WM_SETFONT, (WPARAM)cellFont, TRUE);
+            MoveWindow(hBtn, bx, by, btnSize, btnSize, FALSE);
+            SendMessageA(hBtn, WM_SETFONT, (WPARAM)cellFont, FALSE);
         }
     }
 
-    InvalidateRect(hwnd, nullptr, TRUE);
+    RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
 
 // ============================================================================
@@ -760,31 +1238,38 @@ LRESULT HandleSliderCustomDraw(const NMCUSTOMDRAW* nmcd) {
     if (nmcd->dwDrawStage == CDDS_ITEMPREPAINT) {
         HDC hdc = nmcd->hdc;
         RECT rc = nmcd->rc;
+        const float w = static_cast<float>(rc.right - rc.left);
+        const float h = static_cast<float>(rc.bottom - rc.top);
 
         if (nmcd->dwItemSpec == TBCD_CHANNEL) {
-            HBRUSH chBrush = CreateSolidBrush(CLR_SLIDER_TRACK);
-            HPEN chPen = CreatePen(PS_SOLID, 1, CLR_WHITE_BRIGHT);
-            HGDIOBJ oldB = SelectObject(hdc, chBrush);
-            HGDIOBJ oldP = SelectObject(hdc, chPen);
-            int midY = (rc.top + rc.bottom) / 2;
-            RoundRect(hdc, rc.left, midY - 3, rc.right, midY + 3, 4, 4);
-            SelectObject(hdc, oldP);
-            SelectObject(hdc, oldB);
-            DeleteObject(chPen);
-            DeleteObject(chBrush);
+            Gdiplus::Graphics g(hdc);
+            fx::Smooth(g);
+            float midY = (rc.top + rc.bottom) / 2.0f;
+
+            // Empty track
+            fx::FillRound(g, static_cast<float>(rc.left), midY - 3.0f, w, 6.0f, 3.0f,
+                          RGB(40, 52, 82), RGB(54, 68, 102), RGB(70, 90, 134), 1.0f);
+
+            // Filled portion (cyan -> pink) up to the current speed step
+            int pos = static_cast<int>(SendMessageA(nmcd->hdr.hwndFrom, TBM_GETPOS, 0, 0));
+            float t = static_cast<float>(std::clamp(pos, MIN_AI_SPEED_STEP, MAX_AI_SPEED_STEP) - MIN_AI_SPEED_STEP) /
+                      static_cast<float>(MAX_AI_SPEED_STEP - MIN_AI_SPEED_STEP);
+            float fw = std::max(6.0f, w * t);
+            Gdiplus::GraphicsPath fill;
+            fx::RoundPath(fill, static_cast<float>(rc.left), midY - 3.0f, fw, 6.0f, 3.0f);
+            Gdiplus::LinearGradientBrush lg(
+                Gdiplus::PointF(static_cast<float>(rc.left), 0.0f),
+                Gdiplus::PointF(static_cast<float>(rc.right), 0.0f),
+                fx::Col(CLR_NEON_X_CYAN), fx::Col(CLR_NEON_O_PINK));
+            g.FillPath(&lg, &fill);
             return CDRF_SKIPDEFAULT;
         }
 
         if (nmcd->dwItemSpec == TBCD_THUMB) {
-            HBRUSH thBrush = CreateSolidBrush(CLR_WHITE_BRIGHT);
-            HPEN thPen = CreatePen(PS_SOLID, 2, CLR_BG_DARK);
-            HGDIOBJ oldB = SelectObject(hdc, thBrush);
-            HGDIOBJ oldP = SelectObject(hdc, thPen);
-            RoundRect(hdc, rc.left + 1, rc.top + 3, rc.right - 1, rc.bottom - 3, 6, 6);
-            SelectObject(hdc, oldP);
-            SelectObject(hdc, oldB);
-            DeleteObject(thPen);
-            DeleteObject(thBrush);
+            Gdiplus::Graphics g(hdc);
+            fx::Smooth(g);
+            fx::FillRound(g, rc.left + 1.0f, rc.top + 2.0f, w - 2.0f, h - 4.0f, (w - 2.0f) / 2.0f,
+                          RGB(255, 255, 255), RGB(196, 208, 230), CLR_NEON_X_CYAN, 2.0f);
             return CDRF_SKIPDEFAULT;
         }
     }
@@ -794,7 +1279,6 @@ LRESULT HandleSliderCustomDraw(const NMCUSTOMDRAW* nmcd) {
 
 // Draws compact speed preset buttons (Slow / Norm / Fast) with crisp borders and active state
 void DrawSpeedPresetButton(const DRAWITEMSTRUCT* dis, int presetStep) {
-    HDC hdc = dis->hDC;
     RECT rc = dis->rcItem;
     if (rc.right <= rc.left || rc.bottom <= rc.top) return;
 
@@ -808,153 +1292,107 @@ void DrawSpeedPresetButton(const DRAWITEMSTRUCT* dis, int presetStep) {
     }
 
     bool pressed = (dis->itemState & ODS_SELECTED) != 0;
-    COLORREF fillCol = pressed ? CLR_CELL_SELECTED
-                     : (isActive ? CLR_PRESET_ACTIVE : CLR_PRESET_IDLE);
-    COLORREF borderCol = isActive ? CLR_WHITE_BRIGHT : CLR_CELL_BORDER;
-    COLORREF textCol = pressed ? CLR_WHITE_BRIGHT
-                     : (isActive ? CLR_BG_DARK : CLR_TEXT_LIGHT);
+    bool hot = (dis->hwndItem == g_hoverWnd);
 
-    HBRUSH hBrush = CreateSolidBrush(fillCol);
-    HPEN hPen = CreatePen(PS_SOLID, isActive ? 2 : 1, borderCol);
-    HGDIOBJ oldBrush = SelectObject(hdc, hBrush);
-    HGDIOBJ oldPen = SelectObject(hdc, hPen);
+    COLORREF top = isActive ? RGB(255, 255, 255) : (hot ? RGB(52, 66, 104) : RGB(40, 52, 82));
+    COLORREF bot = isActive ? RGB(205, 216, 236) : (hot ? RGB(36, 48, 78) : RGB(28, 38, 62));
+    if (pressed) { top = fx::Shade(top, -20); bot = fx::Shade(bot, -20); }
+    COLORREF border = isActive ? CLR_NEON_X_CYAN : (hot ? CLR_NEON_X_CYAN : CLR_CELL_BORDER);
+    COLORREF textCol = isActive ? CLR_BG_DARK : CLR_TEXT_LIGHT;
 
-    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 6, 6);
+    fx::Canvas cv(dis->hDC, rc, CLR_PANEL_BG);
+    {
+        Gdiplus::Graphics g(cv.mem);
+        fx::Smooth(g);
+        fx::FillRound(g, 1.0f, 1.0f, cv.w - 2.0f, cv.h - 2.0f, 8.0f, top, bot, border,
+                      (isActive || hot) ? 1.8f : 1.0f);
+    }
 
     char text[32] = {};
     GetWindowTextA(dis->hwndItem, text, sizeof(text));
-
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, textCol);
-    HGDIOBJ oldFont = SelectObject(hdc, g_smallUiFont);
-    DrawTextA(hdc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-    SelectObject(hdc, oldFont);
-    SelectObject(hdc, oldPen);
-    SelectObject(hdc, oldBrush);
-    DeleteObject(hPen);
-    DeleteObject(hBrush);
+    RECT tr = { 0, pressed ? 1 : 0, cv.w, cv.h + (pressed ? 1 : 0) };
+    fx::Text(cv.mem, text, tr, g_smallUiFont, textCol, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
 // Draws Start, Restart, End, and Help buttons with polished bevel highlight, border, and shadow
 void DrawActionButton(const DRAWITEMSTRUCT* dis, COLORREF fillColor) {
-    HDC hdc = dis->hDC;
     RECT rc = dis->rcItem;
     if (rc.right <= rc.left || rc.bottom <= rc.top) return;
 
     bool pressed = (dis->itemState & ODS_SELECTED) != 0;
     bool focused = (dis->itemState & ODS_FOCUS) != 0;
+    bool hot = (dis->hwndItem == g_hoverWnd);
 
-    int r = GetRValue(fillColor);
-    int g = GetGValue(fillColor);
-    int b = GetBValue(fillColor);
+    COLORREF base = pressed ? fx::Shade(fillColor, -34) : (hot ? fx::Shade(fillColor, 22) : fillColor);
+    COLORREF top = fx::Shade(base, 40);
+    COLORREF bottom = fx::Shade(base, -26);
+    COLORREF border = focused ? CLR_WHITE_BRIGHT : fx::Shade(fillColor, -62);
 
-    COLORREF topHighlight = RGB(std::min(255, r + 48), std::min(255, g + 48), std::min(255, b + 48));
-    COLORREF bottomShadow = RGB(std::max(0, r - 45), std::max(0, g - 45), std::max(0, b - 45));
-    COLORREF actualFill = pressed ? bottomShadow : fillColor;
-    COLORREF borderCol = focused ? CLR_WHITE_BRIGHT : bottomShadow;
+    fx::Canvas cv(dis->hDC, rc, CLR_PANEL_BG);
+    {
+        Gdiplus::Graphics g(cv.mem);
+        fx::Smooth(g);
+        const float w = static_cast<float>(cv.w);
+        const float h = static_cast<float>(cv.h);
 
-    HBRUSH hBrush = CreateSolidBrush(actualFill);
-    HPEN hPen = CreatePen(PS_SOLID, focused ? 2 : 1, borderCol);
-    HGDIOBJ oldBrush = SelectObject(hdc, hBrush);
-    HGDIOBJ oldPen = SelectObject(hdc, hPen);
+        // Soft drop shadow
+        if (!pressed) {
+            Gdiplus::GraphicsPath sh;
+            fx::RoundPath(sh, 2.0f, 3.0f, w - 4.0f, h - 4.0f, 9.0f);
+            Gdiplus::SolidBrush sb(fx::Col(RGB(0, 0, 0), 70));
+            g.FillPath(&sb, &sh);
+        }
 
-    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, 8);
+        fx::FillRound(g, 1.5f, 1.5f, w - 4.0f, h - 5.0f, 9.0f, top, bottom, border, focused ? 2.0f : 1.0f);
 
-    // Subtle top edge highlight when not pressed
-    if (!pressed && (rc.right - rc.left) > 12 && (rc.bottom - rc.top) > 10) {
-        HPEN hiPen = CreatePen(PS_SOLID, 1, topHighlight);
-        SelectObject(hdc, hiPen);
-        MoveToEx(hdc, rc.left + 6, rc.top + 2, nullptr);
-        LineTo(hdc, rc.right - 6, rc.top + 2);
-        SelectObject(hdc, hPen);
-        DeleteObject(hiPen);
+        // Glossy highlight on the top half
+        if (!pressed && w > 16.0f && h > 14.0f) {
+            Gdiplus::GraphicsPath gloss;
+            fx::RoundPath(gloss, 3.5f, 3.0f, w - 8.0f, (h - 6.0f) * 0.42f, 6.0f);
+            Gdiplus::SolidBrush gb(fx::Col(RGB(255, 255, 255), 52));
+            g.FillPath(&gb, &gloss);
+        }
     }
 
     char text[64] = {};
     GetWindowTextA(dis->hwndItem, text, sizeof(text));
-
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, CLR_BG_DARK);
-    HGDIOBJ oldFont = SelectObject(hdc, g_uiFont);
-    DrawTextA(hdc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-    SelectObject(hdc, oldFont);
-    SelectObject(hdc, oldPen);
-    SelectObject(hdc, oldBrush);
-    DeleteObject(hPen);
-    DeleteObject(hBrush);
+    RECT tr = { 0, pressed ? 2 : 0, cv.w - 2, cv.h - 3 + (pressed ? 2 : 0) };
+    fx::Text(cv.mem, text, tr, g_uiFont, CLR_BG_DARK, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
 // Draws neon-accented 'X' or 'O' strokes for X/O games (never used for Word Tic-Tac-Toe letters)
-bool DrawNeonXO(HDC hdc, char sym, const RECT& rc, bool selected) {
+bool DrawNeonXO(Gdiplus::Graphics& g, char sym, float w, float h, bool selected) {
     char upper = static_cast<char>(std::toupper(static_cast<unsigned char>(sym)));
     if (upper != 'X' && upper != 'O') {
         return false;
     }
 
     COLORREF baseColor = (upper == 'X') ? CLR_NEON_X_CYAN : CLR_NEON_O_PINK;
-    COLORREF haloColor = (upper == 'X') ? RGB(0, 110, 130) : RGB(130, 20, 82);
+    float m = std::min(w, h);
+    float pad = std::max(14.0f, m * 0.27f);
+    float pw = std::clamp(m / 11.0f, 4.0f, 9.0f);
 
-    int w = rc.right - rc.left;
-    int h = rc.bottom - rc.top;
-    int pad = std::max(8, std::min(w, h) / 5);
-
-    int left = rc.left + pad;
-    int top = rc.top + pad;
-    int right = rc.right - pad;
-    int bottom = rc.bottom - pad;
-    int penW = std::clamp(std::min(w, h) / 14, 3, 7);
-
-    HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    float left = pad, top = pad, right = w - pad, bottom = h - pad;
 
     if (upper == 'X') {
-        HPEN haloPen = CreatePen(PS_SOLID, penW + 3, haloColor);
-        HGDIOBJ oldPen = SelectObject(hdc, haloPen);
-        MoveToEx(hdc, left, top, nullptr);
-        LineTo(hdc, right, bottom);
-        MoveToEx(hdc, right, top, nullptr);
-        LineTo(hdc, left, bottom);
-
-        HPEN corePen = CreatePen(PS_SOLID, penW, baseColor);
-        SelectObject(hdc, corePen);
-        MoveToEx(hdc, left, top, nullptr);
-        LineTo(hdc, right, bottom);
-        MoveToEx(hdc, right, top, nullptr);
-        LineTo(hdc, left, bottom);
-
-        SelectObject(hdc, oldPen);
-        DeleteObject(corePen);
-        DeleteObject(haloPen);
+        fx::GlowLine(g, baseColor, pw, left, top, right, bottom);
+        fx::GlowLine(g, baseColor, pw, right, top, left, bottom);
     } else {
-        HPEN haloPen = CreatePen(PS_SOLID, penW + 3, haloColor);
-        HGDIOBJ oldPen = SelectObject(hdc, haloPen);
-        Ellipse(hdc, left, top, right, bottom);
-
-        HPEN corePen = CreatePen(PS_SOLID, penW, baseColor);
-        SelectObject(hdc, corePen);
-        Ellipse(hdc, left, top, right, bottom);
-
-        SelectObject(hdc, oldPen);
-        DeleteObject(corePen);
-        DeleteObject(haloPen);
+        fx::GlowEllipse(g, baseColor, pw, left, top, right - left, bottom - top);
     }
 
     if (selected) {
-        HPEN selPen = CreatePen(PS_DOT, 1, CLR_NEON_X_CYAN);
-        HGDIOBJ oldSel = SelectObject(hdc, selPen);
-        Rectangle(hdc, rc.left + 4, rc.top + 4, rc.right - 4, rc.bottom - 4);
-        SelectObject(hdc, oldSel);
-        DeleteObject(selPen);
+        Gdiplus::Pen selPen(fx::Col(CLR_NEON_X_CYAN, 200), 1.5f);
+        selPen.SetDashStyle(Gdiplus::DashStyleDot);
+        Gdiplus::GraphicsPath sp;
+        fx::RoundPath(sp, 5.0f, 5.0f, w - 10.0f, h - 10.0f, 10.0f);
+        g.DrawPath(&selPen, &sp);
     }
-
-    SelectObject(hdc, oldBrush);
     return true;
 }
 
 // Draws each board square with highlights for 4x4, Word/Numerical target cell, and last move
 void DrawBoardCellButton(const DRAWITEMSTRUCT* dis) {
-    HDC hdc = dis->hDC;
     RECT rc = dis->rcItem;
     if (rc.right <= rc.left || rc.bottom <= rc.top) return;
 
@@ -973,50 +1411,82 @@ void DrawBoardCellButton(const DRAWITEMSTRUCT* dis) {
                         r == g_targetRow && c == g_targetCol);
     bool isLastMove = (g_hasLastMove && r == g_lastMoveRow && c == g_lastMoveCol);
     bool isPressed = (dis->itemState & ODS_SELECTED) != 0;
+    bool hot = (dis->hwndItem == g_hoverWnd) && g_matchStarted;
 
     COLORREF fillCol = isSelected ? CLR_CELL_SELECTED
                      : (isValidTarget ? CLR_CELL_VALID_DST
                      : (isKeyCursor ? CLR_CELL_CUR_CELL
                      : (isLastMove ? CLR_CELL_LAST_MOVE
                      : (isPressed ? RGB(34, 45, 70) : CLR_CELL_EMPTY))));
+    if (hot && !isPressed) fillCol = fx::Shade(fillCol, 9);
 
     COLORREF borderCol = isSelected ? CLR_NEON_X_CYAN
                        : (isValidTarget ? CLR_BORDER_VALID
                        : (isKeyCursor ? CLR_BORDER_CUR_CELL
-                       : (isLastMove ? CLR_BORDER_LAST : CLR_CELL_BORDER)));
-
-    int borderWidth = (isSelected || isValidTarget || isKeyCursor || isLastMove) ? 2 : 1;
-
-    HBRUSH hBrush = CreateSolidBrush(fillCol);
-    HPEN hPen = CreatePen(PS_SOLID, borderWidth, borderCol);
-    HGDIOBJ oldBrush = SelectObject(hdc, hBrush);
-    HGDIOBJ oldPen = SelectObject(hdc, hPen);
-
-    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 10, 10);
+                       : (isLastMove ? CLR_BORDER_LAST
+                       : (hot ? CLR_NEON_X_CYAN : CLR_CELL_BORDER))));
+    bool highlighted = (isSelected || isValidTarget || isKeyCursor || isLastMove || hot);
 
     std::string trimmed(text);
     while (!trimmed.empty() && trimmed.front() == ' ') trimmed.erase(trimmed.begin());
     while (!trimmed.empty() && trimmed.back() == ' ') trimmed.pop_back();
 
-    if (!trimmed.empty()) {
-        char bareChar = 0;
-        if (trimmed.size() == 1) {
-            bareChar = trimmed[0];
-        } else if (trimmed.size() == 3 && trimmed.front() == '[' && trimmed.back() == ']') {
-            bareChar = trimmed[1];
+    char bareChar = 0;
+    if (trimmed.size() == 1) {
+        bareChar = trimmed[0];
+    } else if (trimmed.size() == 3 && trimmed.front() == '[' && trimmed.back() == ']') {
+        bareChar = trimmed[1];
+    }
+    bool drawAsNeonXO = (!trimmed.empty() && g_currentGame != GAME_WORD &&
+                         (bareChar == 'X' || bareChar == 'x' || bareChar == 'O' || bareChar == 'o'));
+
+    fx::Canvas cv(dis->hDC, rc, CLR_BOARD_PLATE);
+    const float w = static_cast<float>(cv.w);
+    const float h = static_cast<float>(cv.h);
+    const float inset = isPressed ? 4.0f : 3.0f;
+
+    {
+        Gdiplus::Graphics g(cv.mem);
+        fx::Smooth(g);
+
+        if (highlighted) {
+            Gdiplus::GraphicsPath gp;
+            fx::RoundPath(gp, inset + 0.5f, inset + 0.5f, w - 2 * inset - 1.0f, h - 2 * inset - 1.0f, 14.0f);
+            fx::Glow(g, gp, borderCol, 3, hot && !isLastMove && !isSelected && !isValidTarget && !isKeyCursor ? 14 : 26);
+        }
+        fx::FillRound(g, inset, inset, w - 2 * inset, h - 2 * inset, 14.0f,
+                      fx::Shade(fillCol, 11), fx::Shade(fillCol, -9), borderCol,
+                      highlighted ? 2.0f : 1.2f);
+
+        // Small mint dot marks a legal destination in the sliding 4x4 game
+        if (isValidTarget && trimmed.empty()) {
+            float rr = std::max(4.0f, std::min(w, h) * 0.09f);
+            Gdiplus::SolidBrush dot(fx::Col(CLR_BORDER_VALID, 190));
+            g.FillEllipse(&dot, w / 2 - rr, h / 2 - rr, rr * 2, rr * 2);
         }
 
-        // Keep Word Tic-Tac-Toe letters as letters rather than X/O neon symbols
-        if (g_currentGame != GAME_WORD &&
-            (bareChar == 'X' || bareChar == 'x' || bareChar == 'O' || bareChar == 'o')) {
-            SelectObject(hdc, oldPen);
-            SelectObject(hdc, oldBrush);
-            DeleteObject(hPen);
-            DeleteObject(hBrush);
-            DrawNeonXO(hdc, bareChar, rc, isSelected);
-            return;
+        if (drawAsNeonXO) {
+            // Newest mark pops in with a small overshoot
+            float pop = 1.0f;
+            if (isLastMove) {
+                ULONGLONG age = GetTickCount64() - g_lastMoveTick;
+                if (age < 240) {
+                    float tt = static_cast<float>(age) / 240.0f;
+                    float ease = 1.0f - std::pow(1.0f - tt, 3.0f);
+                    pop = 0.55f + 0.45f * ease + 0.12f * std::sin(tt * 3.14159f);
+                }
+            }
+            if (pop != 1.0f) {
+                g.TranslateTransform(w / 2, h / 2);
+                g.ScaleTransform(pop, pop);
+                g.TranslateTransform(-w / 2, -h / 2);
+            }
+            DrawNeonXO(g, bareChar, w, h, isSelected);
+            g.ResetTransform();
         }
+    }
 
+    if (!trimmed.empty() && !drawAsNeonXO) {
         char lead = bareChar ? bareChar : trimmed[0];
         COLORREF textCol = CLR_TEXT_LIGHT;
         if (g_currentGame == GAME_WORD) {
@@ -1031,21 +1501,14 @@ void DrawBoardCellButton(const DRAWITEMSTRUCT* dis) {
             textCol = CLR_NEON_X_CYAN;
         }
 
-        int cellW = rc.right - rc.left;
-        HFONT fontToUse = (cellW >= 74) ? g_boardFont : g_smallBoardFont;
-        HGDIOBJ oldFont = SelectObject(hdc, fontToUse);
-
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, textCol);
-        DrawTextA(hdc, trimmed.c_str(), -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-        SelectObject(hdc, oldFont);
+        HFONT fontToUse = (cv.w >= 74) ? g_boardFont : g_smallBoardFont;
+        RECT shadowRc = { 0, 2, cv.w, cv.h + 2 };
+        RECT textRc = { 0, 0, cv.w, cv.h };
+        fx::Text(cv.mem, trimmed.c_str(), shadowRc, fontToUse, fx::Shade(textCol, -150),
+                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        fx::Text(cv.mem, trimmed.c_str(), textRc, fontToUse, textCol,
+                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
-
-    SelectObject(hdc, oldPen);
-    SelectObject(hdc, oldBrush);
-    DeleteObject(hPen);
-    DeleteObject(hBrush);
 }
 
 // ============================================================================
@@ -1100,6 +1563,7 @@ void RecordLastMoveFromDiff(
                 if (r < (int)beforeInt.size() && c < (int)beforeInt[r].size() &&
                     beforeInt[r][c] != afterInt[r][c] && afterInt[r][c] != 0) {
                     g_hasLastMove = true;
+                    StartMoveAnimation();
                     g_lastMoveRow = r;
                     g_lastMoveCol = c;
                     return;
@@ -1119,6 +1583,7 @@ void RecordLastMoveFromDiff(
                     if (r < (int)beforeChar.size() && c < (int)beforeChar[r].size() &&
                         beforeChar[r][c] == '.' && afterChar[r][c] != '.') {
                         g_hasLastMove = true;
+                    StartMoveAnimation();
                         g_lastMoveRow = r;
                         g_lastMoveCol = c;
                         return;
@@ -1133,6 +1598,7 @@ void RecordLastMoveFromDiff(
                 if (r < (int)beforeChar.size() && c < (int)beforeChar[r].size() &&
                     beforeChar[r][c] != afterChar[r][c]) {
                     g_hasLastMove = true;
+                    StartMoveAnimation();
                     g_lastMoveRow = r;
                     g_lastMoveCol = c;
                     return;
@@ -1230,7 +1696,7 @@ void UpdateScreen(HWND hwnd) {
         if (g_matchEndedManually) {
             statusMsg = "Game ended. Press Start or Restart to play again";
         } else {
-            statusMsg = "Select game and players, then press Start";
+            statusMsg = "Choose the players, then press Start to begin";
         }
     } else if (g_isNumerical && g_intEngine) {
         const auto matrix = g_intEngine->get_board().get_display_matrix();
@@ -1239,10 +1705,10 @@ void UpdateScreen(HWND hwnd) {
         for (int r = 0; r < g_rows; ++r) {
             for (int c = 0; c < g_cols; ++c) {
                 if (matrix[r][c] == 0) {
-                    SetWindowTextA(g_cells[r][c], " ");
+                    SetTextIfChanged(g_cells[r][c], " ");
                 } else {
                     std::string val = std::to_string(matrix[r][c]);
-                    SetWindowTextA(g_cells[r][c], val.c_str());
+                    SetTextIfChanged(g_cells[r][c], val.c_str());
                 }
             }
         }
@@ -1283,7 +1749,7 @@ void UpdateScreen(HWND hwnd) {
                     label = "[" + label + "]";
                 }
 
-                SetWindowTextA(g_cells[r][c], label.c_str());
+                SetTextIfChanged(g_cells[r][c], label.c_str());
             }
         }
 
@@ -1316,12 +1782,12 @@ void UpdateScreen(HWND hwnd) {
         }
     }
 
-    SetWindowTextA(g_statusText, statusMsg.c_str());
+    SetTextIfChanged(g_statusText, statusMsg.c_str());
 
     for (int r = 0; r < g_rows; ++r) {
         for (int c = 0; c < g_cols; ++c) {
             if (g_cells[r][c] && IsPlayableShapeCell(g_currentGame, r, c)) {
-                InvalidateRect(g_cells[r][c], nullptr, TRUE);
+                InvalidateRect(g_cells[r][c], nullptr, FALSE);
             }
         }
     }
@@ -1331,6 +1797,20 @@ void UpdateScreen(HWND hwnd) {
         g_matchEndedManually = false;
         StopAITimer(hwnd);
         MessageBoxA(hwnd, statusMsg.c_str(), "Game Over", MB_OK | MB_ICONINFORMATION);
+    }
+}
+
+// Shows the freshly created board (e.g. the 4x4 starting tokens) before Start is pressed
+static void PreviewBoardCells() {
+    if (g_isNumerical || !g_charEngine) return;
+    const auto matrix = g_charEngine->get_board().get_display_matrix();
+    for (int r = 0; r < g_rows && r < (int)g_cells.size(); ++r) {
+        for (int c = 0; c < g_cols && c < (int)g_cells[r].size(); ++c) {
+            if (!g_cells[r][c] || !IsPlayableShapeCell(g_currentGame, r, c)) continue;
+            char ch = matrix[r][c];
+            if (g_currentGame == GAME_WORD && ch == '.') ch = ' ';
+            SetTextIfChanged(g_cells[r][c], std::string(1, ch).c_str());
+        }
     }
 }
 
@@ -1365,7 +1845,17 @@ void SetupMatchState(HWND hwnd, bool autoStart) {
     g_charEngine.reset();
     g_intEngine.reset();
 
-    CreateBoardButtons(hwnd);
+    // Rebuild the cell controls only when the game changed; otherwise reuse and blank them (no flicker)
+    if (g_cells.empty() || g_cellsGame != static_cast<int>(g_currentGame)) {
+        CreateBoardButtons(hwnd);
+        g_cellsGame = static_cast<int>(g_currentGame);
+    } else {
+        for (auto& row : g_cells) {
+            for (HWND btn : row) {
+                if (btn) SetTextIfChanged(btn, " ");
+            }
+        }
+    }
     UpdateExtraControls();
 
     if (g_isNumerical) {
@@ -1414,6 +1904,8 @@ void SetupMatchState(HWND hwnd, bool autoStart) {
 
     if (autoStart) {
         SyncAITurns(hwnd);
+    } else {
+        PreviewBoardCells();
     }
     UpdateScreen(hwnd);
 }
@@ -1601,12 +2093,16 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                 CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, "Segoe UI");
 
-            g_lblGame = CreateWindowA("STATIC", "Game:", WS_CHILD | WS_VISIBLE,
+            g_titleFont = CreateFontA(22, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, "Segoe UI");
+
+            g_lblGame = CreateWindowA("STATIC", "Board Games Arena", WS_CHILD | WS_VISIBLE,
                 0, 0, 50, 24, hwnd, nullptr, nullptr, nullptr);
-            SendMessageA(g_lblGame, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+            SendMessageA(g_lblGame, WM_SETFONT, (WPARAM)g_titleFont, TRUE);
 
             g_comboGame = CreateWindowA("COMBOBOX", "",
-                WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+                WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL,   // never shown: kept only as the game-index holder
                 0, 0, 200, 260, hwnd, (HMENU)ID_COMBO_GAME, nullptr, nullptr);
             SendMessageA(g_comboGame, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
             AttachKeyForwarding(g_comboGame);
@@ -1711,12 +2207,21 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             SendMessageA(g_comboNumChoice, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
             AttachKeyForwarding(g_comboNumChoice);
 
+            g_btnGamesHub = CreateWindowA("BUTTON", "Games",
+                WS_CHILD | BS_OWNERDRAW,
+                0, 0, 72, 31, hwnd, (HMENU)ID_BTN_GAMES_HUB, nullptr, nullptr);
+            SendMessageA(g_btnGamesHub, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+            AttachKeyForwarding(g_btnGamesHub);
+
+            CreateHubGameButtons(hwnd);
+
             g_statusText = CreateWindowA("STATIC", "",
                 WS_CHILD | WS_VISIBLE | SS_CENTER,
                 0, 0, 500, 28, hwnd, nullptr, nullptr, nullptr);
             SendMessageA(g_statusText, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
 
             SetupMatchState(hwnd, false);
+            ShowGameHub(hwnd);
             return 0;
         }
 
@@ -1729,18 +2234,41 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             HDC hdc = (HDC)wParam;
             RECT rc = {};
             GetClientRect(hwnd, &rc);
-            FillRect(hdc, &rc, g_hbrBgDark);
+            if (rc.right <= rc.left || rc.bottom <= rc.top) return 1;
 
-            if (rc.right - rc.left > 24) {
-                HBRUSH cardBrush = CreateSolidBrush(CLR_PANEL_BG);
-                HPEN cardPen = CreatePen(PS_SOLID, 1, CLR_PANEL_BORDER);
-                HGDIOBJ oldB = SelectObject(hdc, cardBrush);
-                HGDIOBJ oldP = SelectObject(hdc, cardPen);
-                RoundRect(hdc, 10, 8, rc.right - 10, g_panelCardBottom, 10, 10);
-                SelectObject(hdc, oldP);
-                SelectObject(hdc, oldB);
-                DeleteObject(cardPen);
-                DeleteObject(cardBrush);
+            {
+                fx::Canvas cv(hdc, rc, CLR_BG_DARK);
+                Gdiplus::Graphics g(cv.mem);
+                fx::Smooth(g);
+                const float w = static_cast<float>(cv.w);
+
+                // Top control panel card with a neon gradient accent line
+                if (cv.w > 24) {
+                    fx::FillRound(g, 10.5f, 8.5f, w - 21.0f, static_cast<float>(g_panelCardBottom - 9), 12.0f,
+                                  CLR_PANEL_BG, CLR_PANEL_BG, CLR_PANEL_BORDER, 1.0f, 200);
+
+                    Gdiplus::LinearGradientBrush acc(
+                        Gdiplus::PointF(28.0f, 0.0f), Gdiplus::PointF(w - 28.0f, 0.0f),
+                        fx::Col(CLR_NEON_X_CYAN), fx::Col(CLR_NEON_O_PINK));
+                    Gdiplus::Pen accPen(&acc, 2.5f);
+                    accPen.SetStartCap(Gdiplus::LineCapRound);
+                    accPen.SetEndCap(Gdiplus::LineCapRound);
+                    g.DrawLine(&accPen, 28.0f, 9.5f, w - 28.0f, 9.5f);
+                }
+
+                // Raised board plate behind the grid
+                if (g_hasBoardPlate && !g_inGameHub) {
+                    float px = static_cast<float>(g_boardPlate.left);
+                    float py = static_cast<float>(g_boardPlate.top);
+                    float pw = static_cast<float>(g_boardPlate.right - g_boardPlate.left);
+                    float ph = static_cast<float>(g_boardPlate.bottom - g_boardPlate.top);
+
+                    Gdiplus::GraphicsPath pp;
+                    fx::RoundPath(pp, px, py, pw, ph, 20.0f);
+                    fx::Glow(g, pp, CLR_NEON_X_CYAN, 3, 9);
+                    fx::FillRound(g, px, py, pw, ph, 20.0f, CLR_BOARD_PLATE, CLR_BOARD_PLATE,
+                                  CLR_PANEL_BORDER, 1.5f, 150);
+                }
             }
             return 1;
         }
@@ -1836,6 +2364,14 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             const auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
             if (!dis) break;
 
+            if (dis->CtlID == ID_BTN_GAMES_HUB) {
+                DrawActionButton(dis, CLR_ACCENT_HELP);
+                return TRUE;
+            }
+            if (dis->CtlID >= ID_HUB_GAME_BASE && dis->CtlID < ID_HUB_GAME_BASE + 11) {
+                DrawHubGameCard(dis);
+                return TRUE;
+            }
             if (dis->CtlID == ID_BTN_START) {
                 DrawActionButton(dis, CLR_ACCENT_START);
                 return TRUE;
@@ -1875,8 +2411,21 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             int id = LOWORD(wParam);
             int code = HIWORD(wParam);
 
+            if (id == ID_BTN_GAMES_HUB) {
+                ShowGameHub(hwnd);
+                return 0;
+            }
+
+            if (id >= ID_HUB_GAME_BASE && id < ID_HUB_GAME_BASE + 11) {
+                LaunchGameFromHub(hwnd, static_cast<GameID>(id - ID_HUB_GAME_BASE));
+                return 0;
+            }
+
             if (id == ID_BTN_START || id == ID_BTN_RESTART) {
+                g_inGameHub = false;
+                UpdateHubAndBoardVisibility();
                 SetupMatchState(hwnd, true);
+                LayoutControls(hwnd);
                 return 0;
             }
 
@@ -1906,7 +2455,16 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             if ((id == ID_COMBO_GAME || id == ID_COMBO_P1_TYPE || id == ID_COMBO_P2_TYPE) &&
                 code == CBN_SELCHANGE) {
+                if (id == ID_COMBO_GAME) {
+                    int sel = (int)SendMessageA(g_comboGame, CB_GETCURSEL, 0, 0);
+                    if (sel >= 0 && sel <= 10) {
+                        g_currentGame = static_cast<GameID>(sel);
+                    }
+                }
+                g_inGameHub = false;
+                UpdateHubAndBoardVisibility();
                 SetupMatchState(hwnd, false);
+                LayoutControls(hwnd);
                 return 0;
             }
 
@@ -1921,6 +2479,17 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_TIMER: {
+            if (wParam == TIMER_ANIM) {
+                if (g_hasLastMove && g_lastMoveRow >= 0 && g_lastMoveRow < (int)g_cells.size() &&
+                    g_lastMoveCol >= 0 && g_lastMoveCol < (int)g_cells[g_lastMoveRow].size() &&
+                    g_cells[g_lastMoveRow][g_lastMoveCol]) {
+                    InvalidateRect(g_cells[g_lastMoveRow][g_lastMoveCol], nullptr, FALSE);
+                }
+                if (GetTickCount64() - g_lastMoveTick > 280) {
+                    KillTimer(hwnd, TIMER_ANIM);
+                }
+                return 0;
+            }
             if (wParam == TIMER_AI_TURN) {
                 if (!IsCurrentTurnNonHuman() || !ExecuteSingleAIStep()) {
                     StopAITimer(hwnd);
@@ -1945,6 +2514,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (g_smallUiFont) DeleteObject(g_smallUiFont);
             if (g_boardFont) DeleteObject(g_boardFont);
             if (g_smallBoardFont) DeleteObject(g_smallBoardFont);
+            if (g_titleFont) DeleteObject(g_titleFont);
             if (g_hbrBgDark) DeleteObject(g_hbrBgDark);
             if (g_hbrPanelBg) DeleteObject(g_hbrPanelBg);
             if (g_hbrInputBg) DeleteObject(g_hbrInputBg);
@@ -1961,6 +2531,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 // ============================================================================
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
+    Gdiplus::GdiplusStartupInput gdiplusStartupInput;
+    ULONG_PTR gdiplusToken = 0;
+    Gdiplus::GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, nullptr);
+
     WNDCLASSA wc = {};
     wc.lpfnWndProc = WindowProc;
     wc.hInstance = hInstance;
@@ -1972,7 +2546,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     g_hWnd = CreateWindowA(
         "FCAIBoardGamesGUI",
         "CS213 - FCAI Board Games Suite",
-        WS_OVERLAPPEDWINDOW,
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT,
         820, 740,
         nullptr, nullptr, hInstance, nullptr
@@ -1987,5 +2561,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         DispatchMessageA(&msg);
     }
 
+    Gdiplus::GdiplusShutdown(gdiplusToken);
     return 0;
 }

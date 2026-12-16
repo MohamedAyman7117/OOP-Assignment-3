@@ -36,5 +36,5 @@ file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/dic.txt
         DESTINATION ${CMAKE_CURRENT_BINARY_DIR})
 
 if(WIN32)
-    target_link_libraries(OOP_Assignment_3 PRIVATE comctl32)
+    target_link_libraries(OOP_Assignment_3 comctl32 gdiplus)
 endif()
