@@ -1,7 +1,9 @@
 #include "BoardGame_Framework.h"
 #include "NumericalXO_Game.h"
 #include "MemoryXO_Game.h"
+#include "FourByFourXO_Game.h"
 #include <iostream>
+#include <limits>
 
 void play_Numerical_xo() {
     auto ui = std::make_shared<NumericalConsoleUI>();
@@ -21,21 +23,32 @@ void play_Memory_xo() {
     game.run();
 }
 
+void play_FourByFour_xo() {
+    auto ui = std::make_shared<FourByFourConsoleUI>();
+    auto board = std::make_shared<FourByFourBoard>();
+    auto players = ui->setup_players();
+
+    bgf::GameEngine<char> game(board, players, ui);
+    game.run();
+}
 
 int main() {
     while (true) {
         std::cout << "\n==============================\n"
-            << "FCAI Board Games (TASK-1) Menu\n"
+            << "FCAI Board Games Menu\n"
             << "==============================\n"
             << "1. Numerical X-O (3x3)\n"
             << "2. Memory X-O (3x3)\n"
+            << "3. Four By Four X-O (4x4)\n"
             << "0. Exit\n"
             << "Choose a game: ";
 
         int choice;
+
         if (!(std::cin >> choice)) {
             std::cin.clear();
-            std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+            std::cin.ignore(
+                std::numeric_limits<std::streamsize>::max(), '\n');
             continue;
         }
 
@@ -48,10 +61,14 @@ int main() {
         case 2:
             play_Memory_xo();
             break;
+        case 3:
+            play_FourByFour_xo();
+            break;
         default:
             std::cout << "Invalid choice. Try again.\n";
             break;
         }
     }
+
     return 0;
 }
