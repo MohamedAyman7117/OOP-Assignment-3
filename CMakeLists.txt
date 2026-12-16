@@ -9,6 +9,7 @@ add_executable(OOP_Assignment_3
         BoardGame_Framework.h
         DiamondXO_Game.cpp
         DiamondXO_Game.h
+        dic.txt
         FourByFourXO_Game.cpp
         FourByFourXO_Game.h
         FourInARow.cpp
@@ -30,3 +31,6 @@ add_executable(OOP_Assignment_3
         Tic_Tac_5x5.h
         Word_Tic_Tac.cpp
         Word_Tic_Tac.h)
+
+file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/dic.txt
+        DESTINATION ${CMAKE_CURRENT_BINARY_DIR})
