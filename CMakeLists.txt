@@ -13,4 +13,5 @@ add_executable(OOP_Assignment_3
         NumericalXO_Game.cpp
         NumericalXO_Game.h
         FourByFourXO_Game.cpp
-        FourByFourXO_Game.h)
+        FourByFourXO_Game.h
+        InfinityXO_Game.cpp)
