@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <limits>
 #include <algorithm>
+#include <random>
 using namespace std;
 
 
@@ -395,8 +396,23 @@ int FourByFourAI::minimax(
     if (sim_board.is_win(enemy))
         return -100 - depth;
 
-    if (depth == 0)
-        return 0;
+    if (depth == 0){
+        int score = 0;
+
+        for (int i = 1; i < 3; i++) {
+            for (int j = 1; j < 3; j++) {
+                if (sim_board.get_cell(i, j) == symbol) {
+                    score += 3;
+                }
+                else if (sim_board.get_cell(i, j) == opponent) {
+                    score -= 3;
+                }
+            }
+        }
+
+        return score;
+        
+    }
 
     char current_symbol;
 
@@ -448,6 +464,10 @@ optional<bgf::Move<char>> FourByFourAI::choose_move()
 
     vector<bgf::Move<char>> moves =
         copy->get_valid_moves(symbol);
+
+    static mt19937 rng(random_device{}());
+
+    shuffle(moves.begin(), moves.end(), rng);
 
     int best_score = -1000;
 
