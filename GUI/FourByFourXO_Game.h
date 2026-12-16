@@ -1,43 +1,46 @@
 #pragma once
- 
-#include "BoardGame_Framework.h" // Your bgf header
-#include <array>
-#include <memory>
-#include <optional>
-#include <string>
-#include <vector>
 
-class XOBoard : public bgf::Board<char> {
+#include "BoardGame_Framework.h"
+
+class FourByFourBoard : public bgf::Board<char>
+{
 private:
     static constexpr char BLANK = ' ';
 
 public:
-    XOBoard();
+    FourByFourBoard();
 
     bool update_board(const bgf::Move<char>& move) override;
+
     bool undo_move(const bgf::Move<char>& move) override;
+
     bool is_win(const bgf::Player<char>& player) const override;
+
     bool is_draw(const bgf::Player<char>& player) const override;
 
     std::unique_ptr<bgf::Board<char>> clone() const override;
+
     std::vector<bgf::Move<char>> get_valid_moves(char symbol) const override;
 };
 
-class XOMinimaxPlayer : public bgf::Player<char> {
+class FourByFourAI : public bgf::Player<char>
+{
 private:
-    char opponent_symbol() const;
-    int minimax(bgf::Board<char>& sim_board, int depth, bool is_maximizing) const;
+    int minimax(bgf::Board<char>& sim_board,
+                int depth, bool maximizing);
 
 public:
-    XOMinimaxPlayer(std::string name, char symbol);
+    FourByFourAI(std::string name, char symbol);
 
     std::optional<bgf::Move<char>> choose_move() override;
 };
 
-class XOConsoleUI : public bgf::ConsoleUI<char> {
+class FourByFourConsoleUI : public bgf::ConsoleUI<char>
+{
 public:
-    XOConsoleUI();
+    FourByFourConsoleUI();
 
     std::array<std::shared_ptr<bgf::Player<char>>, 2> setup_players() override;
+
     std::optional<bgf::Move<char>> get_human_move(const bgf::Player<char>& player) override;
 };
