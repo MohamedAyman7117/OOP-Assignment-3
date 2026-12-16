@@ -14,16 +14,6 @@
 #include <cctype>
 #include <ostream>
 using namespace std;
-/*
-Word Tic-tac-toe
-1- Introduction: A version where players place letters on the board to form valid three-letter words.
-2- Board: A 3x3 grid.
-3-Rules: Players take turns placing one letter on the board, attempting to form a valid word. Players can
-build upon letters already on the board.
-4-Winning Condition: The first player to form a valid three-letter word horizontally, vertically, or diagonally
-wins. The game is a draw if the board is filled without a valid word being formed.
-*/
-
 
 class Word_Tic_Tac : public bgf::Board<char> {
 private:
@@ -89,4 +79,4 @@ public:
 
     bgf::Move<char> choose_best_move(const Word_Tic_Tac &current_board) const;
 };
-#endif //OOP_ASSIGNMENT_3_WORD_TIC_TAC_H
+#endif

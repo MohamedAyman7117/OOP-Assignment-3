@@ -10,12 +10,6 @@
 #include <set>
 
 using namespace std;
-/*
-5 * 5 Tic-tac-toe
-Introduction: A variant played on a larger 5x5 grid where the goal is to have the most three-in-a-row sequences.
-Board: A 5x5 grid.
-Rules: Players take turns placing their mark in an empty square until only one square remains empty. This
-*/
 
 
 class Tic_Tac_5x5 : public bgf::Board<char> {
@@ -68,4 +62,4 @@ public:
     std::optional<bgf::Move<char> > choose_move() override;
 };
 
-#endif //OOP_ASSIGNMENT_3_TIC_TAC_5X5_H
+#endif

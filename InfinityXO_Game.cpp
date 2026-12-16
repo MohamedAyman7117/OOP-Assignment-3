@@ -198,12 +198,21 @@ std::array<std::shared_ptr<bgf::Player<char>>, 2> InfinityConsoleUI::setup_playe
         }
 
         std::string name = prompt_player_name(label);
-        bgf::PlayerType type = prompt_player_type(label);
+        int choice = 0;
+        std::cout << "Select " << label << " type:\n"
+                  << "1. Human\n"
+                  << "2. Random\n"
+                  << "Choose (1-2): ";
 
-        if (type == bgf::PlayerType::RANDOM) {
+        while (!(std::cin >> choice) || std::cin.peek() != '\n' || (choice != 1 && choice != 2)) {
+            std::cin.clear();
+            std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+            std::cout << "Invalid choice, please Enter only 1 or 2 : ";
+        }
+        std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+
+        if (choice == 2) {
             players[i] = std::make_shared<bgf::RandomPlayer<char>>(name, symbol);
-        } else if (type == bgf::PlayerType::AI) {
-            players[i] = std::make_shared<InfinityMinimaxPlayer>(name, symbol);
         } else {
             players[i] = std::make_shared<bgf::Player<char>>(name, symbol, bgf::PlayerType::HUMAN);
         }
@@ -231,76 +240,3 @@ std::optional<bgf::Move<char>> InfinityConsoleUI::get_human_move(const bgf::Play
 
 //===============================================================================================//
 
-//===============================================================================================//
-
-
-////////////////////////////////////////Nour part//////////////////////////////////////////////////
-char InfinityMinimaxPlayer::opponent_symbol() const {
-    if (this->symbol == 'X') return 'O';
-    if (this->symbol == 'O') return 'X';
-    return (this->symbol == 'x') ? '0' : 'x';
-}
-
-int InfinityMinimaxPlayer::evaluate_board(const InfinityBoard& sim_board) const {
-    bgf::Player<char> self_probe(this->name, this->symbol, bgf::PlayerType::AI);
-    bgf::Player<char> opp_probe("Opponent", opponent_symbol(), bgf::PlayerType::HUMAN);
-
-    if (sim_board.is_win(self_probe)) return 1000;
-    if (sim_board.is_win(opp_probe)) return -1000;
-
-    int score = 0;
-    const auto& history = sim_board.get_move_history();
-    const bool will_vanish_next = (history.size() >= 6);
-    const auto oldest_pos = will_vanish_next
-        ? std::optional<std::pair<int, int>>{{history.front().get_x(), history.front().get_y()}}
-        : std::nullopt;
-
-    auto is_oldest_cell = [&](int r, int c) -> bool {
-        return oldest_pos.has_value() && oldest_pos->first == r && oldest_pos->second == c;
-    };
-
-    const int lines[8][3][2] = {
-        {{0, 0}, {0, 1}, {0, 2}},
-        {{1, 0}, {1, 1}, {1, 2}},
-        {{2, 0}, {2, 1}, {2, 2}},
-        {{0, 0}, {1, 0}, {2, 0}},
-        {{0, 1}, {1, 1}, {2, 1}},
-        {{0, 2}, {1, 2}, {2, 2}},
-        {{0, 0}, {1, 1}, {2, 2}},
-        {{0, 2}, {1, 1}, {2, 0}}
-    };
-
-    const char me = this->symbol;
-    const char opp = opponent_symbol();
-
-    for (const auto& line : lines) {
-        int my_count = 0, opp_count = 0, empty_count = 0;
-        bool has_oldest = false;
-
-        for (int k = 0; k < 3; ++k) {
-            int r = line[k][0];
-            int c = line[k][1];
-            char cell = sim_board.get_cell(r, c);
-            if (cell == me) {
-                ++my_count;
-                if (is_oldest_cell(r, c)) has_oldest = true;
-            } else if (cell == opp) {
-                ++opp_count;
-                if (is_oldest_cell(r, c)) has_oldest = true;
-            } else {
-                ++empty_count;
-            }
-        }
-
-        if (my_count == 2 && empty_count == 1) {
-            score += has_oldest ? 15 : 40;
-        } else if (opp_count == 2 && empty_count == 1) {
-            score -= has_oldest ? 15 : 45;
-        }
-    }
-
-    if (sim_board.get_cell(1, 1) == me) score += is_oldest_cell(1, 1) ? 2 : 10;
-    if (sim_board.get_cell(1, 1) == opp) score -= is_oldest_cell(1, 1) ? 2 : 10;
-
-    return score;
-}
